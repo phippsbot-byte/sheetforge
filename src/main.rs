@@ -372,17 +372,29 @@ fn main() -> Result<()> {
                         println!("Hidden sheets: {}", pkg.hidden_sheets.join(", "));
                     }
                     if !pkg.named_ranges.is_empty() {
+                        let total_nr = pkg.named_ranges.len();
+                        let hidden_nr = pkg.named_ranges.iter().filter(|n| n.hidden).count();
+                        let shown = total_nr.min(12);
                         let preview: Vec<String> = pkg
                             .named_ranges
                             .iter()
-                            .take(8)
-                            .map(|n| format!("{}={}", n.name, n.refers_to))
+                            .take(shown)
+                            .map(|n| {
+                                if n.hidden {
+                                    format!("{} [hidden]={}", n.name, n.refers_to)
+                                } else {
+                                    format!("{}={}", n.name, n.refers_to)
+                                }
+                            })
                             .collect();
-                        println!(
-                            "Named ranges ({}): {}",
-                            pkg.named_ranges.len(),
-                            preview.join(", ")
-                        );
+                        let mut meta = format!("{total_nr}");
+                        if hidden_nr > 0 {
+                            meta.push_str(&format!(", {hidden_nr} hidden"));
+                        }
+                        if shown < total_nr {
+                            meta.push_str(&format!(", showing {shown} of {total_nr}"));
+                        }
+                        println!("Named ranges ({meta}): {}", preview.join(", "));
                     }
                     if let Some(cp) = &pkg.calc_props {
                         println!(

@@ -51,6 +51,7 @@ pub fn workbook_recalc_options() -> XlsxRecalculateOptions {
     opts.limits.max_formula_cells = max_f;
     opts.limits.max_cells = max_f.saturating_mul(10).max(20_000_000);
     opts.limits.max_operation_roots = max_f;
+    opts.limits.max_operation_text_bytes = 64 << 20;
     opts.limits.max_affected_regions = max_f;
     opts.limits.max_affected_work = (max_f as u64).saturating_mul(200).max(200_000_000);
     opts.limits.max_input_bytes = 256 << 20;
@@ -60,6 +61,18 @@ pub fn workbook_recalc_options() -> XlsxRecalculateOptions {
     opts.limits.max_text_bytes = 512 << 20;
     opts.limits.max_affected_scratch_bytes = 128 << 20;
     opts
+}
+
+pub fn explain_recalc_err(context: &str, err: impl std::fmt::Display) -> anyhow::Error {
+    let msg = err.to_string();
+    if msg.contains("limit") {
+        anyhow::anyhow!(
+            "{context}: {msg} (configured formula limit: {}; raise with `--max-formulas <N>` or `SHEETFORGE_MAX_FORMULAS=<N>`, or use `patch --no-recalc` for surgical OOXML edits)",
+            current_max_formulas_limit()
+        )
+    } else {
+        anyhow::anyhow!("{context}: {msg}")
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -375,10 +388,14 @@ pub fn inspect_file(path: &Path) -> Result<InspectReport> {
     let mut wb = open_workbook_auto(path)
         .with_context(|| format!("failed to open workbook '{}'", path.display()))?;
 
-    let package = if is_xlsx_family(path) {
-        inspect_zip_package(&raw_bytes).ok()
+    let (package, style_reg, xml_meta) = if is_xlsx_family(path) {
+        (
+            inspect_zip_package(&raw_bytes).ok(),
+            StyleRegistry::from_xlsx_bytes(&raw_bytes),
+            parse_all_sheets_xml_meta(&raw_bytes).unwrap_or_default(),
+        )
     } else {
-        None
+        (None, StyleRegistry::default(), BTreeMap::new())
     };
 
     let sheet_names = wb.sheet_names().to_vec();
@@ -390,6 +407,7 @@ pub fn inspect_file(path: &Path) -> Result<InspectReport> {
         let mut rows = 0u32;
         let mut cols = 0u32;
         let mut header_preview = Vec::new();
+        let sheet_xml = xml_meta.get(name);
 
         if let Ok(range) = wb.worksheet_range(name) {
             let (h, w) = range.get_size();
@@ -406,8 +424,18 @@ pub fn inspect_file(path: &Path) -> Result<InspectReport> {
                     }
                 }
                 if r_idx == 0 {
-                    for cell in row.iter().take(12) {
-                        let s = format_calamine_data(cell);
+                    let abs_r = sr + 1;
+                    for (c_idx, cell) in row.iter().take(12).enumerate() {
+                        let abs_c = sc + c_idx as u32 + 1;
+                        let style_idx = sheet_xml
+                            .and_then(|sx| sx.cells.get(&(abs_r, abs_c)))
+                            .and_then(|m| m.style_idx);
+                        let s = match cell {
+                            Data::Int(i) => style_reg.format_number_for_style(*i as f64, style_idx),
+                            Data::Float(f) => style_reg.format_number_for_style(*f, style_idx),
+                            Data::DateTime(dt) => style_reg.format_date_for_style(dt.as_f64(), style_idx),
+                            _ => format_calamine_data(cell),
+                        };
                         if !s.is_empty() {
                             header_preview.push(s);
                         }
@@ -771,8 +799,8 @@ pub fn patch_file_with_options(
     }
 
     // Open workbook ONCE in source-preserving mode
-    let mut wb = Workbook::open_preserving(orig_bytes.clone(),    workbook_recalc_options())
-        .map_err(|e| anyhow::anyhow!("failed to open workbook in source-preserving mode: {e}"))?;
+    let mut wb = Workbook::open_preserving(orig_bytes.clone(), workbook_recalc_options())
+        .map_err(|e| explain_recalc_err("failed to open workbook in source-preserving mode", e))?;
     let default_sheet = wb
         .sheet_names()
         .into_iter()
@@ -908,8 +936,8 @@ pub fn recalc_file(path: &Path, output: Option<&Path>, in_place: bool) -> Result
     }
     let orig_bytes = std::fs::read(path)
         .with_context(|| format!("failed to read '{}'", path.display()))?;
-    let res = recalculate_xlsx_bytes(&orig_bytes,    workbook_recalc_options())
-        .map_err(|e| anyhow::anyhow!("recalculation failed: {e}"))?;
+    let res = recalculate_xlsx_bytes(&orig_bytes, workbook_recalc_options())
+        .map_err(|e| explain_recalc_err("recalculation failed", e))?;
     let preservation = compare_zip_parts(&orig_bytes, &res.bytes)?;
 
     let dest = if let Some(out) = output {
@@ -946,8 +974,8 @@ pub fn audit_file(path: &Path) -> Result<AuditReport> {
         .with_context(|| format!("failed to read '{}'", path.display()))?;
     let xml_sheets = parse_all_sheets_xml_meta(&bytes)?;
 
-    let mut wb = Workbook::open_preserving(bytes,    workbook_recalc_options())
-        .map_err(|e| anyhow::anyhow!("failed to open workbook for audit: {e}"))?;
+    let mut wb = Workbook::open_preserving(bytes, workbook_recalc_options())
+        .map_err(|e| explain_recalc_err("failed to open workbook for audit", e))?;
     wb.evaluate_all()
         .map_err(|e| anyhow::anyhow!("evaluation failed during audit: {e}"))?;
 
@@ -986,10 +1014,25 @@ pub fn audit_file(path: &Path) -> Result<AuditReport> {
                 });
             }
 
-            // 2. Stale / missing cached value detection
+            // 2. Stale / missing cached value detection + engine compatibility checks
             if let Some(ref f) = formula {
                 total_formulas += 1;
                 formula_rows_by_col.entry(c).or_default().push(r);
+
+                let f_upper = f.to_ascii_uppercase();
+                if f_upper.contains("ROW(INDIRECT(")
+                    || (f_upper.contains("SUMPRODUCT(") && f_upper.contains("WEEKDAY(ROW("))
+                {
+                    issues.push(AuditIssue {
+                        severity: "warning".into(),
+                        kind: "engine_compat_warning".into(),
+                        sheet: sheet.clone(),
+                        cell: a1.clone(),
+                        message: format!(
+                            "formula {f} uses implicit array coercion over ROW()/INDIRECT() which formualizer 0.17 may evaluate as 0; verify against Excel or use `patch --no-recalc`"
+                        ),
+                    });
+                }
 
                 let cached = meta.cached_value.as_deref().unwrap_or("");
                 if cached.is_empty() && !val_str.is_empty() {
@@ -1706,20 +1749,94 @@ fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn parse_input_sweep(spec: &str) -> Result<(Option<String>, u32, u32, Vec<f64>)> {
+#[derive(Debug, Clone)]
+struct SweepValue {
+    display: String,
+    literal: LiteralValue,
+}
+
+/// Parse an ISO calendar date `YYYY-MM-DD` into an Excel 1900-system serial number (with Lotus 1900 leap-year bug).
+fn parse_iso_date_to_excel_serial(s: &str) -> Option<f64> {
+    let parts: Vec<&str> = s.split('-').collect();
+    if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 {
+        return None;
+    }
+    let y: i32 = parts[0].parse().ok()?;
+    let m: u32 = parts[1].parse().ok()?;
+    let d: u32 = parts[2].parse().ok()?;
+    if !(1900..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Howard Hinnant civil-from-days inverse: days since 1970-01-01
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = (y_adj - era * 400) as u32;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days_since_1970 = era * 146097 + (doe as i32) - 719468;
+    // 1970-01-01 is Excel serial 25569 (includes the fake 1900-02-29)
+    let serial = days_since_1970 + 25569;
+    if serial <= 0 {
+        return None;
+    }
+    Some(serial as f64)
+}
+
+fn parse_sweep_token(raw: &str) -> SweepValue {
+    let t = raw.trim();
+    // Explicit quotes force text even if numeric/date-like
+    if ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+        && t.len() >= 2
+    {
+        let inner = &t[1..t.len() - 1];
+        return SweepValue {
+            display: inner.to_string(),
+            literal: LiteralValue::Text(inner.to_string()),
+        };
+    }
+    if let Some(serial) = parse_iso_date_to_excel_serial(t) {
+        return SweepValue {
+            display: t.to_string(),
+            literal: LiteralValue::Number(serial),
+        };
+    }
+    if t.eq_ignore_ascii_case("true") {
+        return SweepValue {
+            display: "TRUE".into(),
+            literal: LiteralValue::Boolean(true),
+        };
+    }
+    if t.eq_ignore_ascii_case("false") {
+        return SweepValue {
+            display: "FALSE".into(),
+            literal: LiteralValue::Boolean(false),
+        };
+    }
+    if let Ok(n) = t.parse::<f64>()
+        && n.is_finite()
+    {
+        return SweepValue {
+            display: format_number(n),
+            literal: LiteralValue::Number(n),
+        };
+    }
+    SweepValue {
+        display: t.to_string(),
+        literal: LiteralValue::Text(t.to_string()),
+    }
+}
+
+fn parse_input_sweep(spec: &str) -> Result<(Option<String>, u32, u32, Vec<SweepValue>)> {
     let (lhs, rhs) = spec
         .split_once('=')
         .ok_or_else(|| anyhow::anyhow!("invalid sweep '{spec}': expected Sheet!A1=v1,v2,v3"))?;
     let cref = parse_cell_ref(lhs)?;
-    let vals: Result<Vec<f64>> = rhs
+    let vals: Vec<SweepValue> = rhs
         .split(',')
-        .map(|s| {
-            s.trim()
-                .parse::<f64>()
-                .map_err(|_| anyhow::anyhow!("non-numeric sweep value '{s}' in '{spec}'"))
-        })
+        .map(parse_sweep_token)
+        .filter(|v| !v.display.is_empty())
         .collect();
-    let vals = vals?;
     if vals.is_empty() {
         bail!("sweep '{spec}' must contain at least one value");
     }
@@ -1751,8 +1868,8 @@ pub fn whatif_file(
 
     let bytes = std::fs::read(path)
         .with_context(|| format!("failed to read '{}'", path.display()))?;
-    let mut wb = Workbook::open_preserving(bytes,    workbook_recalc_options())
-        .map_err(|e| anyhow::anyhow!("failed to open workbook: {e}"))?;
+    let mut wb = Workbook::open_preserving(bytes, workbook_recalc_options())
+        .map_err(|e| explain_recalc_err("failed to open workbook", e))?;
     let default_sheet = wb
         .sheet_names()
         .into_iter()
@@ -1785,19 +1902,19 @@ pub fn whatif_file(
 
         let mut header = vec![format!("{label_a} \\ {label_b} ({out_lbl})")];
         for vb in &vals_b {
-            header.push(format_number(*vb));
+            header.push(vb.display.clone());
         }
         table.push(header);
 
         for va in &vals_a {
-            let mut row = vec![format_number(*va)];
+            let mut row = vec![va.display.clone()];
             for vb in &vals_b {
-                wb.set_value(&sheet_a, ra, ca, LiteralValue::Number(*va))
+                wb.set_value(&sheet_a, ra, ca, va.literal.clone())
                     .map_err(|e| anyhow::anyhow!("set_value {label_a}: {e}"))?;
-                wb.set_value(&sheet_b, rb, cb, LiteralValue::Number(*vb))
+                wb.set_value(&sheet_b, rb, cb, vb.literal.clone())
                     .map_err(|e| anyhow::anyhow!("set_value {label_b}: {e}"))?;
                 wb.evaluate_all()
-                    .map_err(|e| anyhow::anyhow!("evaluate failed: {e}"))?;
+                    .map_err(|e| explain_recalc_err("evaluate failed", e))?;
                 let out_v = wb
                     .get_value(out_sh, *out_r, *out_c)
                     .as_ref()
@@ -1828,11 +1945,11 @@ pub fn whatif_file(
         table.push(header);
 
         for va in &vals_a {
-            wb.set_value(&sheet_a, ra, ca, LiteralValue::Number(*va))
+            wb.set_value(&sheet_a, ra, ca, va.literal.clone())
                 .map_err(|e| anyhow::anyhow!("set_value {label_a}: {e}"))?;
             wb.evaluate_all()
-                .map_err(|e| anyhow::anyhow!("evaluate failed: {e}"))?;
-            let mut row = vec![format_number(*va)];
+                .map_err(|e| explain_recalc_err("evaluate failed", e))?;
+            let mut row = vec![va.display.clone()];
             for (sh, r, c, _) in &parsed_outs {
                 let out_v = wb
                     .get_value(sh, *r, *c)
@@ -1884,8 +2001,8 @@ pub fn goalseek_file(
 
     let bytes = std::fs::read(path)
         .with_context(|| format!("failed to read '{}'", path.display()))?;
-    let mut wb = Workbook::open_preserving(bytes,    workbook_recalc_options())
-        .map_err(|e| anyhow::anyhow!("failed to open workbook: {e}"))?;
+    let mut wb = Workbook::open_preserving(bytes, workbook_recalc_options())
+        .map_err(|e| explain_recalc_err("failed to open workbook", e))?;
     let default_sheet = wb
         .sheet_names()
         .into_iter()
@@ -2084,7 +2201,7 @@ pub fn scenarios_file(path: &Path, spec: &ScenarioSpec) -> Result<ScenariosRepor
     let xml_meta = parse_all_sheets_xml_meta(&bytes).unwrap_or_default();
 
     let mut wb = Workbook::open_preserving(bytes, workbook_recalc_options())
-        .map_err(|e| anyhow::anyhow!("failed to open workbook: {e}"))?;
+        .map_err(|e| explain_recalc_err("failed to open workbook", e))?;
     let default_sheet = wb
         .sheet_names()
         .into_iter()

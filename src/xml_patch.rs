@@ -24,6 +24,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 pub struct NamedRangeInfo {
     pub name: String,
     pub refers_to: String,
+    pub hidden: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -90,7 +91,7 @@ pub fn inspect_zip_package(bytes: &[u8]) -> Result<PackageInventory> {
     for i in 0..archive.len() {
         let file = archive.by_index(i)?;
         let name = file.name().to_string();
-        if name.starts_with("xl/charts/") && name.ends_with(".xml") {
+        if name.starts_with("xl/charts/chart") && name.ends_with(".xml") {
             inv.charts += 1;
         } else if name.starts_with("xl/pivotTables/") && name.ends_with(".xml") {
             inv.pivots += 1;
@@ -126,6 +127,7 @@ fn enrich_workbook_metadata(
         let mut in_defined_name = false;
         let mut cur_dn_name = String::new();
         let mut cur_dn_val = String::new();
+        let mut cur_dn_hidden = false;
 
         loop {
             match reader.read_event_into(&mut buf) {
@@ -165,11 +167,20 @@ fn enrich_workbook_metadata(
                         in_defined_name = true;
                         cur_dn_name.clear();
                         cur_dn_val.clear();
+                        cur_dn_hidden = false;
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"name"
-                                && let Ok(v) = attr.unescape_value()
-                            {
-                                cur_dn_name = v.into_owned();
+                            match attr.key.as_ref() {
+                                b"name" => {
+                                    if let Ok(v) = attr.unescape_value() {
+                                        cur_dn_name = v.into_owned();
+                                    }
+                                }
+                                b"hidden" => {
+                                    if let Ok(v) = attr.unescape_value() {
+                                        cur_dn_hidden = v == "1" || v.eq_ignore_ascii_case("true");
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -213,7 +224,8 @@ fn enrich_workbook_metadata(
                     if !cur_dn_name.is_empty() {
                         inv.named_ranges.push(NamedRangeInfo {
                             name: cur_dn_name.clone(),
-                            refers_to: cur_dn_val.clone(),
+                            refers_to: cur_dn_val.trim().to_string(),
+                            hidden: cur_dn_hidden,
                         });
                     }
                 }

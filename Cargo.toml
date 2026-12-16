@@ -1,6 +1,6 @@
 [package]
 name = "sheetforge"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 description = "Lossless, zero-LibreOffice spreadsheet engine, CLI, and MCP server for AI agents"
 license = "MIT OR Apache-2.0"
