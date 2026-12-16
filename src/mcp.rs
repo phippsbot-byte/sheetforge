@@ -344,22 +344,15 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 fn extract_render_prefs(args: &Value) -> RenderPrefs {
+    let (eff_theme, eff_font, eff_size) = crate::theme::effective_prefs(
+        args.get("theme").and_then(|v| v.as_str()).map(String::from),
+        args.get("font").and_then(|v| v.as_str()).map(String::from),
+        args.get("font_size").and_then(|v| v.as_f64()),
+    );
     RenderPrefs {
-        theme: args
-            .get("theme")
-            .and_then(|v| v.as_str())
-            .map(String::from)
-            .or_else(|| std::env::var("SHEETFORGE_THEME").ok()),
-        font_family: args
-            .get("font")
-            .and_then(|v| v.as_str())
-            .map(String::from)
-            .or_else(|| std::env::var("SHEETFORGE_FONT").ok()),
-        font_size: args.get("font_size").and_then(|v| v.as_f64()).or_else(|| {
-            std::env::var("SHEETFORGE_FONT_SIZE")
-                .ok()
-                .and_then(|v| v.parse::<f64>().ok())
-        }),
+        theme: eff_theme,
+        font_family: eff_font,
+        font_size: eff_size,
     }
 }
 
@@ -476,27 +469,22 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
                 .get("spec")
                 .ok_or_else(|| anyhow::anyhow!("missing required object argument 'spec'"))?;
             let mut spec: CreateSpec = serde_json::from_value(spec_val.clone())?;
-            if spec.theme.is_none() {
-                spec.theme = args
-                    .get("theme")
+            let (eff_theme, eff_font, eff_size) = crate::theme::effective_prefs(
+                args.get("theme")
                     .and_then(|v| v.as_str())
                     .map(String::from)
-                    .or_else(|| std::env::var("SHEETFORGE_THEME").ok());
-            }
-            if spec.font_name.is_none() {
-                spec.font_name = args
-                    .get("font")
+                    .or(spec.theme.take()),
+                args.get("font")
                     .and_then(|v| v.as_str())
                     .map(String::from)
-                    .or_else(|| std::env::var("SHEETFORGE_FONT").ok());
-            }
-            if spec.font_size.is_none() {
-                spec.font_size = args.get("font_size").and_then(|v| v.as_f64()).or_else(|| {
-                    std::env::var("SHEETFORGE_FONT_SIZE")
-                        .ok()
-                        .and_then(|v| v.parse::<f64>().ok())
-                });
-            }
+                    .or(spec.font_name.take()),
+                args.get("font_size")
+                    .and_then(|v| v.as_f64())
+                    .or(spec.font_size.take()),
+            );
+            spec.theme = eff_theme;
+            spec.font_name = eff_font;
+            spec.font_size = eff_size;
             Ok(serde_json::to_value(create_from_spec(&spec, out)?)?)
         }
         "sheet_whatif" => {

@@ -5,6 +5,7 @@ mod mcp;
 mod render;
 mod structural;
 mod style_writer;
+mod theme;
 mod trace;
 mod xml_patch;
 
@@ -290,15 +291,45 @@ enum Commands {
         spec: PathBuf,
         #[arg(short, long)]
         output: PathBuf,
-        /// Override Excel theme: navy, slate, emerald, crimson, monochrome, modern/aptos (env: SHEETFORGE_THEME)
+        /// Override Excel theme (preset name OR path to any Office .thmx file)
         #[arg(long)]
         theme: Option<String>,
-        /// Override workbook font family (e.g. "Aptos", "Calibri", "Arial", "IBM Plex Sans") (env: SHEETFORGE_FONT)
+        /// Override workbook font family (e.g. "Calibri", "Aptos", "Georgia", "Arial")
         #[arg(long)]
         font: Option<String>,
-        /// Override workbook base font size in Excel points (default 11.0) (env: SHEETFORGE_FONT_SIZE)
+        /// Override workbook base font size in Excel points (default 11.0)
         #[arg(long)]
         font_size: Option<f64>,
+    },
+
+    /// Losslessly apply an Excel theme (built-in preset or any Office .thmx file) to an existing workbook
+    ApplyTheme {
+        file: PathBuf,
+        /// Theme name (navy/slate/emerald/crimson/monochrome/modern) or path to a .thmx file (defaults to saved config)
+        #[arg(long)]
+        theme: Option<String>,
+        /// Destination .xlsx/.xlsm path
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Overwrite input file in place
+        #[arg(long)]
+        in_place: bool,
+    },
+
+    /// View or update persistent user preferences (~/.config/sheetforge/config.toml: default .thmx theme, font, size)
+    Config {
+        /// Set default Excel theme (built-in name or path to a .thmx file; .thmx files are copied into ~/.config/sheetforge/)
+        #[arg(long)]
+        set_theme: Option<String>,
+        /// Set default preferred font family
+        #[arg(long)]
+        set_font: Option<String>,
+        /// Set default preferred base font size (points/px)
+        #[arg(long)]
+        set_font_size: Option<f64>,
+        /// Reset saved preferences back to defaults
+        #[arg(long)]
+        reset: bool,
     },
 
     /// Print a compact agent-friendly cheat sheet and MCP config snippet
@@ -980,19 +1011,11 @@ fn main() -> Result<()> {
         } => {
             let raw = std::fs::read_to_string(&spec)?;
             let mut parsed: CreateSpec = serde_json::from_str(&raw)?;
-            if let Some(t) = theme.or_else(|| std::env::var("SHEETFORGE_THEME").ok()) {
-                parsed.theme = Some(t);
-            }
-            if let Some(f) = font.or_else(|| std::env::var("SHEETFORGE_FONT").ok()) {
-                parsed.font_name = Some(f);
-            }
-            if let Some(sz) = font_size.or_else(|| {
-                std::env::var("SHEETFORGE_FONT_SIZE")
-                    .ok()
-                    .and_then(|v| v.parse::<f64>().ok())
-            }) {
-                parsed.font_size = Some(sz);
-            }
+            let (eff_theme, eff_font, eff_size) =
+                crate::theme::effective_prefs(theme.or(parsed.theme.take()), font.or(parsed.font_name.take()), font_size.or(parsed.font_size.take()));
+            parsed.theme = eff_theme;
+            parsed.font_name = eff_font;
+            parsed.font_size = eff_size;
             let report = create_from_spec(&parsed, &output)?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1004,6 +1027,134 @@ fn main() -> Result<()> {
                     report.formulas_calculated,
                     report.elapsed_ms
                 );
+            }
+        }
+        Commands::ApplyTheme {
+            file,
+            theme,
+            output,
+            in_place,
+        } => {
+            let (eff_theme, _, _) = crate::theme::effective_prefs(theme, None, None);
+            let bytes = std::fs::read(&file)?;
+            let (out_bytes, theme_name) =
+                crate::style_writer::apply_theme_to_existing_xlsx(&bytes, eff_theme.as_deref())?;
+            let dest = if in_place {
+                file.clone()
+            } else {
+                output.unwrap_or_else(|| {
+                    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("workbook");
+                    let ext = file.extension().and_then(|s| s.to_str()).unwrap_or("xlsx");
+                    file.parent()
+                        .unwrap_or_else(|| std::path::Path::new("."))
+                        .join(format!("{stem}.themed.{ext}"))
+                })
+            };
+            std::fs::write(&dest, &out_bytes)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "input_path": file.display().to_string(),
+                        "output_path": dest.display().to_string(),
+                        "theme_applied": theme_name
+                    }))?
+                );
+            } else {
+                println!("Applied theme '{}' -> {}", theme_name, dest.display());
+            }
+        }
+        Commands::Config {
+            set_theme,
+            set_font,
+            set_font_size,
+            reset,
+        } => {
+            if reset {
+                if let Some(p) = crate::theme::config_path()
+                    && p.exists()
+                {
+                    std::fs::remove_file(&p)?;
+                }
+                println!("Reset Sheetforge config to built-in defaults.");
+            } else {
+                let mut cfg = crate::theme::load_user_config();
+                let mut changed = false;
+                if let Some(t) = set_theme {
+                    let p = std::path::PathBuf::from(&t);
+                    if p.is_file() {
+                        // Validate .thmx / .xml and copy into ~/.config/sheetforge/ so it stays durable
+                        let loaded = crate::theme::load_theme_from_file(&p)?;
+                        if let Some(dir) = crate::theme::config_dir() {
+                            std::fs::create_dir_all(&dir)?;
+                            let fname = p
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("default.thmx");
+                            let dest = dir.join(fname);
+                            if dest != p {
+                                std::fs::copy(&p, &dest)?;
+                            }
+                            cfg.theme = Some(dest.display().to_string());
+                            println!(
+                                "Installed theme '{}' (#{} / #{}, font: {}) -> {}",
+                                loaded.name,
+                                loaded.primary_dark,
+                                loaded.primary_accent,
+                                loaded.minor_font,
+                                dest.display()
+                            );
+                        } else {
+                            cfg.theme = Some(t);
+                        }
+                    } else {
+                        cfg.theme = Some(t);
+                    }
+                    changed = true;
+                }
+                if let Some(f) = set_font {
+                    cfg.font = Some(f);
+                    changed = true;
+                }
+                if let Some(sz) = set_font_size {
+                    cfg.font_size = Some(sz);
+                    changed = true;
+                }
+                if changed {
+                    let saved = crate::theme::save_user_config(&cfg)?;
+                    println!("Saved preferences to {}", saved.display());
+                }
+                let (et, ef, es) = crate::theme::effective_prefs(None, None, None);
+                let resolved = crate::theme::resolve_theme(et.as_deref());
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "config_path": crate::theme::config_path().map(|p| p.display().to_string()),
+                            "theme": et,
+                            "resolved_theme_name": resolved.name,
+                            "primary_dark": format!("#{}", resolved.primary_dark),
+                            "primary_accent": format!("#{}", resolved.primary_accent),
+                            "highlight": format!("#{}", resolved.highlight_fg),
+                            "font": ef.unwrap_or_else(|| resolved.minor_font.clone()),
+                            "font_size": es.unwrap_or(11.0),
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Active config ({}):\n  theme: {} ({} · #{} / #{} / #{})\n  font:  {}\n  size:  {:.1} pt",
+                        crate::theme::config_path()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "<none>".into()),
+                        et.as_deref().unwrap_or("navy (default)"),
+                        resolved.name,
+                        resolved.primary_dark,
+                        resolved.primary_accent,
+                        resolved.highlight_fg,
+                        ef.as_deref().unwrap_or(&resolved.minor_font),
+                        es.unwrap_or(11.0),
+                    );
+                }
             }
         }
         Commands::AgentGuide => {
@@ -1022,14 +1173,11 @@ fn resolve_render_prefs(
     font: Option<String>,
     font_size: Option<f64>,
 ) -> RenderPrefs {
+    let (eff_theme, eff_font, eff_size) = crate::theme::effective_prefs(theme, font, font_size);
     RenderPrefs {
-        theme: theme.or_else(|| std::env::var("SHEETFORGE_THEME").ok()),
-        font_family: font.or_else(|| std::env::var("SHEETFORGE_FONT").ok()),
-        font_size: font_size.or_else(|| {
-            std::env::var("SHEETFORGE_FONT_SIZE")
-                .ok()
-                .and_then(|v| v.parse::<f64>().ok())
-        }),
+        theme: eff_theme,
+        font_family: eff_font,
+        font_size: eff_size,
     }
 }
 

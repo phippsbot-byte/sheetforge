@@ -208,17 +208,14 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
         row_h_px.insert(r, h);
     }
 
-    // Chrome colors by user theme preference
-    let (canvas_bg, banner_bg, banner_title_fg, banner_stat_fg, header_bg, header_fg) =
-        match grid.prefs.theme.as_deref().unwrap_or("navy").to_ascii_lowercase().as_str() {
-            "dark" => ("#0b1120", "#1e293b", "#f8fafc", "#94a3b8", "#334155", "#e2e8f0"),
-            "light" | "minimal" => ("#ffffff", "#f1f5f9", "#0f172a", "#475569", "#f8fafc", "#334155"),
-            "emerald" | "forest" => ("#f0fdf4", "#064e3b", "#f8fafc", "#a7f3d0", "#d1fae5", "#064e3b"),
-            "crimson" | "burgundy" => ("#fef2f2", "#7f1d1d", "#f8fafc", "#fecaca", "#fee2e2", "#7f1d1d"),
-            "slate" | "wallstreet" => ("#f8fafc", "#1e293b", "#f8fafc", "#cbd5e1", "#e2e8f0", "#1e293b"),
-            "modern" | "aptos" | "teal" => ("#f0f9ff", "#0f4c5c", "#f8fafc", "#bae6fd", "#e0f2fe", "#0c4a6e"),
-            _ => ("#f8fafc", "#0f172a", "#f8fafc", "#94a3b8", "#e2e8f0", "#334155"),
-        };
+    // Chrome colors by user theme preference (supports built-in names AND real Office .thmx files!)
+    let resolved_chrome = crate::theme::resolve_theme(grid.prefs.theme.as_deref());
+    let canvas_bg = resolved_chrome.canvas_bg.as_str();
+    let banner_bg = resolved_chrome.banner_bg.as_str();
+    let banner_title_fg = resolved_chrome.banner_title_fg.as_str();
+    let banner_stat_fg = resolved_chrome.banner_stat_fg.as_str();
+    let header_bg = resolved_chrome.header_bg.as_str();
+    let header_fg = resolved_chrome.header_fg.as_str();
 
     // Font family stack (honors --font preference, else workbook majority font, else clean system sans)
     let wb_font = {

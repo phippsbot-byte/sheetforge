@@ -7,106 +7,8 @@ use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
 use crate::address::{parse_a1_coords, parse_range_ref};
+use crate::theme::{ResolvedTheme, resolve_theme};
 use crate::xml_patch::inspect_zip_package;
-
-/// Named Excel theme color palette for `sheetforge create`.
-#[derive(Debug, Clone, Copy)]
-pub struct ExcelThemePalette {
-    pub name: &'static str,
-    pub primary_dark: &'static str,
-    pub primary_accent: &'static str,
-    pub subtitle_fill: &'static str,
-    pub subtitle_fg: &'static str,
-    pub total_fill: &'static str,
-    pub highlight_fill: &'static str,
-    pub highlight_fg: &'static str,
-    pub input_fill: &'static str,
-    pub input_fg: &'static str,
-    pub border_color: &'static str,
-}
-
-pub fn resolve_theme_palette(name: Option<&str>) -> ExcelThemePalette {
-    match name.unwrap_or("navy").trim().to_ascii_lowercase().as_str() {
-        "slate" | "wallstreet" | "charcoal" => ExcelThemePalette {
-            name: "WallStreetSlate",
-            primary_dark: "1E293B",
-            primary_accent: "334155",
-            subtitle_fill: "E2E8F0",
-            subtitle_fg: "1E293B",
-            total_fill: "F1F5F9",
-            highlight_fill: "ECFDF5",
-            highlight_fg: "14532D",
-            input_fill: "EFF6FF",
-            input_fg: "1D4ED8",
-            border_color: "334155",
-        },
-        "emerald" | "forest" | "green" => ExcelThemePalette {
-            name: "ExecutiveEmerald",
-            primary_dark: "064E3B",
-            primary_accent: "047857",
-            subtitle_fill: "D1FAE5",
-            subtitle_fg: "065F46",
-            total_fill: "F0FDF4",
-            highlight_fill: "FEF3C7",
-            highlight_fg: "92400E",
-            input_fill: "EFF6FF",
-            input_fg: "1D4ED8",
-            border_color: "065F46",
-        },
-        "crimson" | "burgundy" | "red" => ExcelThemePalette {
-            name: "ExecutiveCrimson",
-            primary_dark: "7F1D1D",
-            primary_accent: "991B1B",
-            subtitle_fill: "FEE2E2",
-            subtitle_fg: "7F1D1D",
-            total_fill: "FEF2F2",
-            highlight_fill: "ECFDF5",
-            highlight_fg: "065F46",
-            input_fill: "EFF6FF",
-            input_fg: "1D4ED8",
-            border_color: "7F1D1D",
-        },
-        "monochrome" | "mono" | "sec" | "print" => ExcelThemePalette {
-            name: "MonochromeSEC",
-            primary_dark: "111827",
-            primary_accent: "374151",
-            subtitle_fill: "F3F4F6",
-            subtitle_fg: "111827",
-            total_fill: "F9FAFB",
-            highlight_fill: "E5E7EB",
-            highlight_fg: "111827",
-            input_fill: "F3F4F6",
-            input_fg: "1D4ED8",
-            border_color: "111827",
-        },
-        "modern" | "aptos" | "teal" | "office2023" => ExcelThemePalette {
-            name: "ModernAptos",
-            primary_dark: "0F4C5C",
-            primary_accent: "156082",
-            subtitle_fill: "E0F2FE",
-            subtitle_fg: "0C4A6E",
-            total_fill: "F0F9FF",
-            highlight_fill: "ECFDF5",
-            highlight_fg: "065F46",
-            input_fill: "EFF6FF",
-            input_fg: "0369A1",
-            border_color: "156082",
-        },
-        _ => ExcelThemePalette {
-            name: "ClassicNavy",
-            primary_dark: "0F172A",
-            primary_accent: "1E3A8A",
-            subtitle_fill: "DBEAFE",
-            subtitle_fg: "1E3A8A",
-            total_fill: "F1F5F9",
-            highlight_fill: "ECFDF5",
-            highlight_fg: "065F46",
-            input_fill: "EFF6FF",
-            input_fg: "1D4ED8",
-            border_color: "334155",
-        },
-    }
-}
 
 /// Built-in board-ready style options for newly created workbooks.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -146,8 +48,14 @@ pub struct SheetStyleSpec {
     pub row_heights: BTreeMap<u32, f64>,
 }
 
-fn build_styles_xml(palette: &ExcelThemePalette, font_name: &str, body_pt: f64) -> String {
-    let f = escape_xml_attr(font_name);
+fn build_styles_xml(
+    palette: &ResolvedTheme,
+    major_font: &str,
+    body_font: &str,
+    body_pt: f64,
+) -> String {
+    let f = escape_xml_attr(body_font);
+    let mf = escape_xml_attr(major_font);
     let body = body_pt.clamp(8.0, 20.0);
     let banner = (body + 2.0).min(24.0);
     let sub = (body - 1.0).max(8.0);
@@ -164,7 +72,7 @@ fn build_styles_xml(palette: &ExcelThemePalette, font_name: &str, body_pt: f64) 
     <font><sz val="{body:.1}"/><color rgb="FF1E293B"/><name val="{f}"/></font>
     <font><b/><sz val="{body:.1}"/><color rgb="FFFFFFFF"/><name val="{f}"/></font>
     <font><b/><sz val="{body:.1}"/><color rgb="FF{pdark}"/><name val="{f}"/></font>
-    <font><b/><sz val="{banner:.1}"/><color rgb="FFFFFFFF"/><name val="{f}"/></font>
+    <font><b/><sz val="{banner:.1}"/><color rgb="FFFFFFFF"/><name val="{mf}"/></font>
     <font><i/><sz val="{sub:.1}"/><color rgb="FF{subfg}"/><name val="{f}"/></font>
     <font><b/><sz val="{body:.1}"/><color rgb="FF{hfg}"/><name val="{f}"/></font>
     <font><sz val="{body:.1}"/><color rgb="FF{ifg}"/><name val="{f}"/></font>
@@ -227,7 +135,10 @@ fn build_styles_xml(palette: &ExcelThemePalette, font_name: &str, body_pt: f64) 
     )
 }
 
-fn build_theme_xml(palette: &ExcelThemePalette, font_name: &str) -> String {
+fn build_theme_xml(palette: &ResolvedTheme, font_name: &str) -> String {
+    if let Some(ref raw) = palette.raw_theme_xml {
+        return raw.clone();
+    }
     let f = escape_xml_attr(font_name);
     format!(
         r##"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -323,19 +234,20 @@ pub fn apply_create_styles(
         .values()
         .find_map(|s| s.theme.as_deref())
         .or(workbook_theme);
-    let first_font = sheet_styles
+    let palette = resolve_theme(first_theme);
+    let explicit_font = sheet_styles
         .values()
         .find_map(|s| s.font_name.as_deref())
-        .or(workbook_font)
-        .unwrap_or("Calibri");
+        .or(workbook_font);
+    let major_font = explicit_font.unwrap_or(&palette.major_font);
+    let first_font = explicit_font.unwrap_or(&palette.minor_font);
     let first_size = sheet_styles
         .values()
         .find_map(|s| s.font_size)
         .or(workbook_font_size)
         .unwrap_or(11.0);
 
-    let palette = resolve_theme_palette(first_theme);
-    let styles_xml = build_styles_xml(&palette, first_font, first_size);
+    let styles_xml = build_styles_xml(&palette, major_font, first_font, first_size);
     let theme_xml = build_theme_xml(&palette, first_font);
 
     let inv = inspect_zip_package(xlsx_bytes)?;
@@ -444,6 +356,77 @@ pub fn apply_create_styles(
     }
 
     Ok(out_buf)
+}
+
+/// Losslessly embed/replace `xl/theme/theme1.xml` in an existing `.xlsx`/`.xlsm` workbook,
+/// keeping all worksheets, formulas, charts, pivots, validations, and VBA byte-identical.
+pub fn apply_theme_to_existing_xlsx(
+    xlsx_bytes: &[u8],
+    theme_spec: Option<&str>,
+) -> Result<(Vec<u8>, String)> {
+    let palette = resolve_theme(theme_spec);
+    let theme_xml = build_theme_xml(&palette, &palette.minor_font);
+
+    let mut archive = ZipArchive::new(Cursor::new(xlsx_bytes))?;
+    let mut has_theme_part = false;
+    for i in 0..archive.len() {
+        if archive.by_index(i)?.name() == "xl/theme/theme1.xml" {
+            has_theme_part = true;
+            break;
+        }
+    }
+
+    let mut out_buf = Vec::with_capacity(xlsx_bytes.len() + theme_xml.len());
+    {
+        let mut writer = ZipWriter::new(Cursor::new(&mut out_buf));
+        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i)?;
+            let name = file.name().to_string();
+
+            if name == "xl/theme/theme1.xml" {
+                writer.start_file(&name, opts)?;
+                writer.write_all(theme_xml.as_bytes())?;
+                continue;
+            }
+            if name == "[Content_Types].xml" && !has_theme_part {
+                let mut xml = String::new();
+                file.read_to_string(&mut xml)?;
+                if !xml.contains("/xl/theme/theme1.xml") {
+                    xml = xml.replace(
+                        "</Types>",
+                        r#"<Override PartName="/xl/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/></Types>"#,
+                    );
+                }
+                writer.start_file(&name, opts)?;
+                writer.write_all(xml.as_bytes())?;
+                continue;
+            }
+            if name == "xl/_rels/workbook.xml.rels" && !has_theme_part {
+                let mut xml = String::new();
+                file.read_to_string(&mut xml)?;
+                if !xml.contains("theme/theme1.xml") {
+                    xml = xml.replace(
+                        "</Relationships>",
+                        r#"<Relationship Id="rIdTheme98" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/></Relationships>"#,
+                    );
+                }
+                writer.start_file(&name, opts)?;
+                writer.write_all(xml.as_bytes())?;
+                continue;
+            }
+            writer.raw_copy_file(file)?;
+        }
+
+        if !has_theme_part {
+            writer.start_file("xl/theme/theme1.xml", opts)?;
+            writer.write_all(theme_xml.as_bytes())?;
+        }
+        writer.finish()?;
+    }
+
+    Ok((out_buf, palette.name))
 }
 
 fn style_worksheet_xml(

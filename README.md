@@ -6,7 +6,7 @@ Single 17 MB native Rust binary. No 1 GB LibreOffice container. No `openpyxl` co
 
 ## Why AI Agents Love It
 - **Built-in `photo` tool (`sheet_photo` over MCP) with native Excel fidelity:** Parses real `xl/theme/theme1.xml` color palettes, theme tints, RGB fills, bold/italic/font-size/font-family, `<row ht="..."/>` dynamic row heights, `wrapText="1"` multi-line wrapping, Excel left-aligned text spill across adjacent empty cells, `<mergeCell>` spans, accounting double borders, built-in & custom date/number formats, blue formula corners, red error flags, `###` overflow warnings, **green edited-input highlights**, and **yellow recalculated-cell highlights**. Over MCP, `sheet_photo` returns an **inline base64 PNG image block** so vision-capable agents literally *see* the sheet in one tool call.
-- **Excel themes & font/sizing preferences (`--theme`, `--font`, `--font-size`):** Create board-ready workbooks with real embedded `xl/theme/theme1.xml` + `xl/styles.xml` palettes (`navy`, `slate`/`wallstreet`, `emerald`, `crimson`, `monochrome`, `modern`/`aptos`), custom font family (`Calibri`, `Aptos`, `Georgia`, `Avenir`, `Arial`, `IBM Plex Sans`), base font size in points, explicit row heights, merged banners, and frozen panes. Set global defaults via `SHEETFORGE_THEME`, `SHEETFORGE_FONT`, and `SHEETFORGE_FONT_SIZE`.
+- **Native Office `.thmx` themes + persistent preferences (`sheetforge config` / `apply-theme`):** Pass ANY real corporate `.thmx` theme file (or built-in preset `navy`, `slate`, `emerald`, `crimson`, `monochrome`, `modern`/`aptos`) to `create`, `photo`, `render`, or `apply-theme`. Sheetforge embeds the `.thmx`'s exact `theme/theme/theme1.xml` byte-identically into `xl/theme/theme1.xml`, derives matching `xl/styles.xml` colors + major/minor fonts, and saves defaults cleanly to `~/.config/sheetforge/config.toml` (`sheetforge config --set-theme Company.thmx --set-font Calibri --set-font-size 11`).
 - **Cross-sheet formula dependency tracer (`sheetforge trace` / `sheet_trace`):** Unwind precedents upstream across every tab all the way to root hardcoded inputs (with automatic row label hints) AND trace dependents downstream in milliseconds.
 - **Scale up to 1,000,000+ formulas per worksheet:** Default limit raised to **2,000,000 formulas** for trusted local workbooks (configurable via `--max-formulas` or `SHEETFORGE_MAX_FORMULAS`). Verified on a **1,000,001-formula single-worksheet `.xlsx` (58.2 MB XML)**: full recalculation in **5.14 s**, `--no-recalc` surgical patch in **0.89 s**.
 - **Patch-only mode (`--no-recalc`):** Surgical OOXML editing that bypasses the calculation engine entirely for unsupported UDFs, exotic constructs, or massive workbooks — sets `fullCalcOnLoad="1"` so Excel refreshes cleanly on open while keeping all other ZIP parts byte-identical.
@@ -86,8 +86,15 @@ sheetforge photo model.xlsx Model!A1:F20 --show-formulas -o formulas.png
 # Trace formula precedents (to root hardcoded inputs) & dependents across all sheets
 sheetforge trace model.xlsx "'DCF Valuation'!B25" --direction both --depth 4
 
-# Create a board-ready themed workbook with real xl/theme/theme1.xml + font/sizing prefs
-sheetforge create spec.json -o board.xlsx --theme emerald --font "Georgia" --font-size 12
+# Save a corporate Office .thmx theme & font/size as your persistent default
+sheetforge config --set-theme /path/to/Company.thmx --set-font Calibri --set-font-size 11
+
+# Create a board-ready themed workbook (automatically uses saved .thmx default, or override with --theme)
+sheetforge create spec.json -o board.xlsx
+sheetforge create spec.json -o board.xlsx --theme /path/to/Company.thmx --font "Georgia" --font-size 12
+
+# Losslessly apply any .thmx theme onto an existing workbook
+sheetforge apply-theme model.xlsx --theme /path/to/Company.thmx -o model.themed.xlsx
 
 # Lossless patch + recalculate + highlighted verification photo (green=edited, yellow=recalculated)
 sheetforge patch model.xlsx \
