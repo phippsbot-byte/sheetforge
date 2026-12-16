@@ -5,6 +5,7 @@ mod mcp;
 mod render;
 mod structural;
 mod style_writer;
+mod trace;
 mod xml_patch;
 
 use std::collections::BTreeMap;
@@ -17,11 +18,12 @@ use crate::address::parse_a1_coords;
 use crate::engine::{
     CreateSpec, ScenarioSpec, audit_file, convert_file, create_from_spec, diff_files,
     format_markdown_table, goalseek_file, inspect_file, load_edits_file, patch_file_with_options,
-    read_range, recalc_file, render_file, render_file_with_highlights, scenarios_file,
+    read_range, recalc_file, render_file_with_highlights, render_file_with_prefs, scenarios_file,
     set_max_formulas_limit, whatif_file,
 };
-use crate::render::CellHighlight;
+use crate::render::{CellHighlight, RenderPrefs};
 use crate::structural::{StructuralOp, StructuralReport, apply_structural_op};
+use crate::trace::{TraceDirection, format_trace_tree, trace_cell};
 
 #[derive(Parser)]
 #[command(
@@ -191,6 +193,15 @@ enum Commands {
         /// Display formulas instead of calculated values
         #[arg(long)]
         show_formulas: bool,
+        /// Chrome theme: navy, slate, emerald, crimson, modern, light, dark (env: SHEETFORGE_THEME)
+        #[arg(long)]
+        theme: Option<String>,
+        /// Preferred font family (e.g. "Aptos", "Calibri", "Helvetica Neue", "Arial") (env: SHEETFORGE_FONT)
+        #[arg(long)]
+        font: Option<String>,
+        /// Preferred base font size in px (default 11.5) (env: SHEETFORGE_FONT_SIZE)
+        #[arg(long)]
+        font_size: Option<f64>,
     },
 
     /// Render a sheet or range to a crisp 2x PNG, vector PDF, or SVG with zero LibreOffice dependency
@@ -202,6 +213,28 @@ enum Commands {
         /// Display formulas instead of calculated values
         #[arg(long)]
         show_formulas: bool,
+        /// Chrome theme: navy, slate, emerald, crimson, modern, light, dark (env: SHEETFORGE_THEME)
+        #[arg(long)]
+        theme: Option<String>,
+        /// Preferred font family (e.g. "Aptos", "Calibri", "Helvetica Neue", "Arial") (env: SHEETFORGE_FONT)
+        #[arg(long)]
+        font: Option<String>,
+        /// Preferred base font size in px (default 11.5) (env: SHEETFORGE_FONT_SIZE)
+        #[arg(long)]
+        font_size: Option<f64>,
+    },
+
+    /// Trace formula precedents (upstream inputs) and/or dependents (downstream impact) across all sheets
+    Trace {
+        file: PathBuf,
+        /// Target cell, e.g. Model!F5 or 'DCF'!C24
+        cell: String,
+        /// Trace direction: precedents, dependents, or both
+        #[arg(long, default_value = "both")]
+        direction: String,
+        /// Maximum traversal depth (1..12, default 6)
+        #[arg(long, default_value_t = 6)]
+        depth: usize,
     },
 
     /// Run an in-memory 1D or 2D sensitivity / what-if matrix across live formulas
@@ -257,6 +290,15 @@ enum Commands {
         spec: PathBuf,
         #[arg(short, long)]
         output: PathBuf,
+        /// Override Excel theme: navy, slate, emerald, crimson, monochrome, modern/aptos (env: SHEETFORGE_THEME)
+        #[arg(long)]
+        theme: Option<String>,
+        /// Override workbook font family (e.g. "Aptos", "Calibri", "Arial", "IBM Plex Sans") (env: SHEETFORGE_FONT)
+        #[arg(long)]
+        font: Option<String>,
+        /// Override workbook base font size in Excel points (default 11.0) (env: SHEETFORGE_FONT_SIZE)
+        #[arg(long)]
+        font_size: Option<f64>,
     },
 
     /// Print a compact agent-friendly cheat sheet and MCP config snippet
@@ -702,7 +744,11 @@ fn main() -> Result<()> {
             output,
             all_sheets,
             show_formulas,
+            theme,
+            font,
+            font_size,
         } => {
+            let prefs = resolve_render_prefs(theme, font, font_size);
             if all_sheets {
                 let info = inspect_file(&file)?;
                 let out_dir = output.unwrap_or_else(|| {
@@ -723,7 +769,7 @@ fn main() -> Result<()> {
                         .map(|ch| if ch.is_alphanumeric() || ch == '-' || ch == '_' { ch } else { '_' })
                         .collect();
                     let dest = out_dir.join(format!("{stem}.{safe_name}.png"));
-                    let r = render_file(&file, Some(&s.name), &dest, show_formulas)?;
+                    let r = render_file_with_prefs(&file, Some(&s.name), &dest, show_formulas, None, prefs.clone())?;
                     reports.push(r);
                 }
                 if cli.json {
@@ -750,7 +796,7 @@ fn main() -> Result<()> {
                     let parent = file.parent().unwrap_or_else(|| std::path::Path::new("."));
                     parent.join(format!("{stem}.photo.png"))
                 });
-                let report = render_file(&file, range.as_deref(), &dest, show_formulas)?;
+                let report = render_file_with_prefs(&file, range.as_deref(), &dest, show_formulas, None, prefs)?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&report)?);
                 } else {
@@ -771,8 +817,12 @@ fn main() -> Result<()> {
             range,
             output,
             show_formulas,
+            theme,
+            font,
+            font_size,
         } => {
-            let report = render_file(&file, range.as_deref(), &output, show_formulas)?;
+            let prefs = resolve_render_prefs(theme, font, font_size);
+            let report = render_file_with_prefs(&file, range.as_deref(), &output, show_formulas, None, prefs)?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -786,6 +836,52 @@ fn main() -> Result<()> {
                     report.overflow_risks_shown,
                     report.elapsed_ms
                 );
+            }
+        }
+        Commands::Trace {
+            file,
+            cell,
+            direction,
+            depth,
+        } => {
+            let dir = TraceDirection::parse(&direction)?;
+            let report = trace_cell(&file, &cell, dir, depth)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Trace {} = {} {} — {} precedent(s), {} dependent(s), {} root input(s) in {:.1} ms",
+                    report.target,
+                    report.value,
+                    report.formula.as_deref().unwrap_or("[input]"),
+                    report.total_precedents,
+                    report.total_dependents,
+                    report.root_inputs.len(),
+                    report.elapsed_ms
+                );
+                if let Some(ref prec) = report.precedents {
+                    println!("\nPrecedents (upstream):");
+                    let mut s = String::new();
+                    format_trace_tree(prec, 0, &mut s);
+                    print!("{s}");
+                }
+                if !report.root_inputs.is_empty() {
+                    println!("\nRoot Hardcoded Inputs ({}):", report.root_inputs.len());
+                    for ri in &report.root_inputs {
+                        let lbl = ri
+                            .label_hint
+                            .as_deref()
+                            .map(|l| format!("  ({l})"))
+                            .unwrap_or_default();
+                        println!("  {} = {}{lbl}", ri.address, ri.value);
+                    }
+                }
+                if let Some(ref dep) = report.dependents {
+                    println!("\nDependents (downstream):");
+                    let mut s = String::new();
+                    format_trace_tree(dep, 0, &mut s);
+                    print!("{s}");
+                }
             }
         }
         Commands::Whatif {
@@ -875,9 +971,28 @@ fn main() -> Result<()> {
                 );
             }
         }
-        Commands::Create { spec, output } => {
+        Commands::Create {
+            spec,
+            output,
+            theme,
+            font,
+            font_size,
+        } => {
             let raw = std::fs::read_to_string(&spec)?;
-            let parsed: CreateSpec = serde_json::from_str(&raw)?;
+            let mut parsed: CreateSpec = serde_json::from_str(&raw)?;
+            if let Some(t) = theme.or_else(|| std::env::var("SHEETFORGE_THEME").ok()) {
+                parsed.theme = Some(t);
+            }
+            if let Some(f) = font.or_else(|| std::env::var("SHEETFORGE_FONT").ok()) {
+                parsed.font_name = Some(f);
+            }
+            if let Some(sz) = font_size.or_else(|| {
+                std::env::var("SHEETFORGE_FONT_SIZE")
+                    .ok()
+                    .and_then(|v| v.parse::<f64>().ok())
+            }) {
+                parsed.font_size = Some(sz);
+            }
             let report = create_from_spec(&parsed, &output)?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -900,6 +1015,22 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn resolve_render_prefs(
+    theme: Option<String>,
+    font: Option<String>,
+    font_size: Option<f64>,
+) -> RenderPrefs {
+    RenderPrefs {
+        theme: theme.or_else(|| std::env::var("SHEETFORGE_THEME").ok()),
+        font_family: font.or_else(|| std::env::var("SHEETFORGE_FONT").ok()),
+        font_size: font_size.or_else(|| {
+            std::env::var("SHEETFORGE_FONT_SIZE")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+        }),
+    }
 }
 
 fn print_agent_guide() {

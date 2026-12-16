@@ -5,7 +5,9 @@
 Single 17 MB native Rust binary. No 1 GB LibreOffice container. No `openpyxl` corruption of charts, pivot tables, `<x14:dataValidations>`, styles, or VBA macros.
 
 ## Why AI Agents Love It
-- **Built-in `photo` tool (`sheet_photo` over MCP) with native formatting fidelity:** Renders real workbook fills (RGB + Excel theme/tint colors), bold/italic fonts, horizontal alignments, `<mergeCell>` spans, accounting double borders, auto-fitted text widths, Excel number formatting (`$#,##0;($#,##0)`, `0.0%`), blue formula corners, red error flags, `###` overflow warnings, **green edited-input highlights**, and **yellow recalculated-cell highlights**. Over MCP, `sheet_photo` returns an **inline base64 PNG image block** so vision-capable agents literally *see* the sheet in one tool call.
+- **Built-in `photo` tool (`sheet_photo` over MCP) with native Excel fidelity:** Parses real `xl/theme/theme1.xml` color palettes, theme tints, RGB fills, bold/italic/font-size/font-family, `<row ht="..."/>` dynamic row heights, `wrapText="1"` multi-line wrapping, Excel left-aligned text spill across adjacent empty cells, `<mergeCell>` spans, accounting double borders, built-in & custom date/number formats, blue formula corners, red error flags, `###` overflow warnings, **green edited-input highlights**, and **yellow recalculated-cell highlights**. Over MCP, `sheet_photo` returns an **inline base64 PNG image block** so vision-capable agents literally *see* the sheet in one tool call.
+- **Excel themes & font/sizing preferences (`--theme`, `--font`, `--font-size`):** Create board-ready workbooks with real embedded `xl/theme/theme1.xml` + `xl/styles.xml` palettes (`navy`, `slate`/`wallstreet`, `emerald`, `crimson`, `monochrome`, `modern`/`aptos`), custom font family (`Calibri`, `Aptos`, `Georgia`, `Avenir`, `Arial`, `IBM Plex Sans`), base font size in points, explicit row heights, merged banners, and frozen panes. Set global defaults via `SHEETFORGE_THEME`, `SHEETFORGE_FONT`, and `SHEETFORGE_FONT_SIZE`.
+- **Cross-sheet formula dependency tracer (`sheetforge trace` / `sheet_trace`):** Unwind precedents upstream across every tab all the way to root hardcoded inputs (with automatic row label hints) AND trace dependents downstream in milliseconds.
 - **Scale up to 1,000,000+ formulas per worksheet:** Default limit raised to **2,000,000 formulas** for trusted local workbooks (configurable via `--max-formulas` or `SHEETFORGE_MAX_FORMULAS`). Verified on a **1,000,001-formula single-worksheet `.xlsx` (58.2 MB XML)**: full recalculation in **5.14 s**, `--no-recalc` surgical patch in **0.89 s**.
 - **Patch-only mode (`--no-recalc`):** Surgical OOXML editing that bypasses the calculation engine entirely for unsupported UDFs, exotic constructs, or massive workbooks — sets `fullCalcOnLoad="1"` so Excel refreshes cleanly on open while keeping all other ZIP parts byte-identical.
 - **Batch multi-input / multi-output scenarios (`sheetforge scenarios` / `sheet_scenarios`):** Evaluate arbitrary named multi-cell/multi-sheet scenario packs and record multiple formatted outputs in one fast in-memory pass (5 scenarios × 4 outputs in **2.5 ms**).
@@ -75,10 +77,17 @@ sheetforge inspect model.xlsx
 # Read range as Markdown, CSV, or JSON (with optional --formulas)
 sheetforge read model.xlsx Model!A1:F20 --formulas
 
-# Take a crisp 2x PNG photo of a sheet/range — or every sheet at once
+# Take a crisp 2x PNG photo of a sheet/range — with optional theme, font & sizing prefs
 sheetforge photo model.xlsx Model!A1:F20 -o preview.png
 sheetforge photo model.xlsx --all-sheets -o ./photos/
+sheetforge photo model.xlsx --theme emerald --font "Georgia" --font-size 12.5 -o styled.png
 sheetforge photo model.xlsx Model!A1:F20 --show-formulas -o formulas.png
+
+# Trace formula precedents (to root hardcoded inputs) & dependents across all sheets
+sheetforge trace model.xlsx "'DCF Valuation'!B25" --direction both --depth 4
+
+# Create a board-ready themed workbook with real xl/theme/theme1.xml + font/sizing prefs
+sheetforge create spec.json -o board.xlsx --theme emerald --font "Georgia" --font-size 12
 
 # Lossless patch + recalculate + highlighted verification photo (green=edited, yellow=recalculated)
 sheetforge patch model.xlsx \

@@ -9,31 +9,118 @@ use zip::{ZipArchive, ZipWriter};
 use crate::address::{parse_a1_coords, parse_range_ref};
 use crate::xml_patch::inspect_zip_package;
 
-/// Built-in board-ready style indices written into xl/styles.xml for newly created workbooks.
-///  0 = general
-///  1 = header (bold white on dark navy #0F172A, centered)
-///  2 = currency ($#,##0;($#,##0);"-")
-///  3 = percent (0.0%)
-///  4 = integer (#,##0;(#,##0);"-")
-///  5 = decimal (#,##0.00;(#,##0.00);"-")
-///  6 = total / total_label (bold #0F172A, #F1F5F9 fill, top thin + bottom double)
-///  7 = total_currency (bold currency, #F1F5F9 fill, top thin + bottom double)
-///  8 = banner (bold white 13pt on #0F172A, centered)
-///  9 = subtitle (italic #1E3A8A 10pt on #DBEAFE, centered)
-/// 10 = section (bold white 11pt on #1E3A8A, centered)
-/// 11 = subtotal / subtotal_label (bold #0F172A, #F1F5F9 fill, top thin + bottom thin)
-/// 12 = subtotal_currency (bold currency, #F1F5F9 fill, top thin + bottom thin)
-/// 13 = highlight / highlight_label (bold #065F46, #ECFDF5 fill, top thin + bottom double)
-/// 14 = highlight_currency (bold #065F46 currency, #ECFDF5 fill, top thin + bottom double)
-/// 15 = highlight_percent (bold #065F46 percent, #ECFDF5 fill, top thin + bottom double)
-/// 16 = input (Wall Street blue #1D4ED8 on #EFF6FF)
-/// 17 = input_currency (Wall Street blue currency on #EFF6FF)
-/// 18 = input_percent (Wall Street blue percent on #EFF6FF)
-/// 19 = total_percent (bold percent, #F1F5F9 fill, top thin + bottom double)
-/// 20 = section_left (bold white 11pt on #1E3A8A, left-aligned)
+/// Named Excel theme color palette for `sheetforge create`.
+#[derive(Debug, Clone, Copy)]
+pub struct ExcelThemePalette {
+    pub name: &'static str,
+    pub primary_dark: &'static str,
+    pub primary_accent: &'static str,
+    pub subtitle_fill: &'static str,
+    pub subtitle_fg: &'static str,
+    pub total_fill: &'static str,
+    pub highlight_fill: &'static str,
+    pub highlight_fg: &'static str,
+    pub input_fill: &'static str,
+    pub input_fg: &'static str,
+    pub border_color: &'static str,
+}
+
+pub fn resolve_theme_palette(name: Option<&str>) -> ExcelThemePalette {
+    match name.unwrap_or("navy").trim().to_ascii_lowercase().as_str() {
+        "slate" | "wallstreet" | "charcoal" => ExcelThemePalette {
+            name: "WallStreetSlate",
+            primary_dark: "1E293B",
+            primary_accent: "334155",
+            subtitle_fill: "E2E8F0",
+            subtitle_fg: "1E293B",
+            total_fill: "F1F5F9",
+            highlight_fill: "ECFDF5",
+            highlight_fg: "14532D",
+            input_fill: "EFF6FF",
+            input_fg: "1D4ED8",
+            border_color: "334155",
+        },
+        "emerald" | "forest" | "green" => ExcelThemePalette {
+            name: "ExecutiveEmerald",
+            primary_dark: "064E3B",
+            primary_accent: "047857",
+            subtitle_fill: "D1FAE5",
+            subtitle_fg: "065F46",
+            total_fill: "F0FDF4",
+            highlight_fill: "FEF3C7",
+            highlight_fg: "92400E",
+            input_fill: "EFF6FF",
+            input_fg: "1D4ED8",
+            border_color: "065F46",
+        },
+        "crimson" | "burgundy" | "red" => ExcelThemePalette {
+            name: "ExecutiveCrimson",
+            primary_dark: "7F1D1D",
+            primary_accent: "991B1B",
+            subtitle_fill: "FEE2E2",
+            subtitle_fg: "7F1D1D",
+            total_fill: "FEF2F2",
+            highlight_fill: "ECFDF5",
+            highlight_fg: "065F46",
+            input_fill: "EFF6FF",
+            input_fg: "1D4ED8",
+            border_color: "7F1D1D",
+        },
+        "monochrome" | "mono" | "sec" | "print" => ExcelThemePalette {
+            name: "MonochromeSEC",
+            primary_dark: "111827",
+            primary_accent: "374151",
+            subtitle_fill: "F3F4F6",
+            subtitle_fg: "111827",
+            total_fill: "F9FAFB",
+            highlight_fill: "E5E7EB",
+            highlight_fg: "111827",
+            input_fill: "F3F4F6",
+            input_fg: "1D4ED8",
+            border_color: "111827",
+        },
+        "modern" | "aptos" | "teal" | "office2023" => ExcelThemePalette {
+            name: "ModernAptos",
+            primary_dark: "0F4C5C",
+            primary_accent: "156082",
+            subtitle_fill: "E0F2FE",
+            subtitle_fg: "0C4A6E",
+            total_fill: "F0F9FF",
+            highlight_fill: "ECFDF5",
+            highlight_fg: "065F46",
+            input_fill: "EFF6FF",
+            input_fg: "0369A1",
+            border_color: "156082",
+        },
+        _ => ExcelThemePalette {
+            name: "ClassicNavy",
+            primary_dark: "0F172A",
+            primary_accent: "1E3A8A",
+            subtitle_fill: "DBEAFE",
+            subtitle_fg: "1E3A8A",
+            total_fill: "F1F5F9",
+            highlight_fill: "ECFDF5",
+            highlight_fg: "065F46",
+            input_fill: "EFF6FF",
+            input_fg: "1D4ED8",
+            border_color: "334155",
+        },
+    }
+}
+
+/// Built-in board-ready style options for newly created workbooks.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SheetStyleSpec {
-    /// Style row 1 as a bold navy header row
+    /// Named Excel theme: "navy" (default), "slate"/"wallstreet", "emerald", "crimson", "monochrome", "modern"/"aptos"
+    #[serde(default)]
+    pub theme: Option<String>,
+    /// Preferred font family (e.g. "Calibri", "Aptos", "Arial", "Helvetica Neue", "IBM Plex Sans")
+    #[serde(default)]
+    pub font_name: Option<String>,
+    /// Preferred base body font size in Excel points (default 11.0; banner/subtitle scale proportionally)
+    #[serde(default)]
+    pub font_size: Option<f64>,
+    /// Style row 1 as a bold header row
     #[serde(default)]
     pub header_row: bool,
     /// Freeze row 1 in Excel (or use `freeze_row` for custom split row)
@@ -48,20 +135,24 @@ pub struct SheetStyleSpec {
     /// Merged cell ranges, e.g. ["A1:F1", "A2:F2"]
     #[serde(default)]
     pub merges: Vec<String>,
-    /// Map of A1 range or single cell (e.g. "B2:F6", "A1:F1") -> style name:
-    /// general | header | banner | subtitle | section | section_left |
-    /// currency | percent | integer | decimal |
-    /// subtotal | subtotal_currency | total | total_currency | total_percent |
-    /// highlight | highlight_currency | highlight_percent |
-    /// input | input_currency | input_percent
+    /// Map of A1 range or single cell -> style name
     #[serde(default)]
     pub formats: BTreeMap<String, String>,
     /// Optional explicit column widths (e.g. {"A": 24.0, "B": 15.0})
     #[serde(default)]
     pub col_widths: BTreeMap<String, f64>,
+    /// Optional explicit row heights in points (e.g. {1: 28.0, 4: 22.0})
+    #[serde(default)]
+    pub row_heights: BTreeMap<u32, f64>,
 }
 
-const STYLES_XML: &str = r##"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+fn build_styles_xml(palette: &ExcelThemePalette, font_name: &str, body_pt: f64) -> String {
+    let f = escape_xml_attr(font_name);
+    let body = body_pt.clamp(8.0, 20.0);
+    let banner = (body + 2.0).min(24.0);
+    let sub = (body - 1.0).max(8.0);
+    format!(
+        r##"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <numFmts count="4">
     <numFmt numFmtId="164" formatCode="$#,##0;($#,##0);&quot;-&quot;"/>
@@ -70,28 +161,28 @@ const STYLES_XML: &str = r##"<?xml version="1.0" encoding="UTF-8" standalone="ye
     <numFmt numFmtId="167" formatCode="#,##0.00;(#,##0.00);&quot;-&quot;"/>
   </numFmts>
   <fonts count="7">
-    <font><sz val="11"/><color rgb="FF1E293B"/><name val="Calibri"/></font>
-    <font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>
-    <font><b/><sz val="11"/><color rgb="FF0F172A"/><name val="Calibri"/></font>
-    <font><b/><sz val="13"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>
-    <font><i/><sz val="10"/><color rgb="FF1E3A8A"/><name val="Calibri"/></font>
-    <font><b/><sz val="11"/><color rgb="FF065F46"/><name val="Calibri"/></font>
-    <font><sz val="11"/><color rgb="FF1D4ED8"/><name val="Calibri"/></font>
+    <font><sz val="{body:.1}"/><color rgb="FF1E293B"/><name val="{f}"/></font>
+    <font><b/><sz val="{body:.1}"/><color rgb="FFFFFFFF"/><name val="{f}"/></font>
+    <font><b/><sz val="{body:.1}"/><color rgb="FF{pdark}"/><name val="{f}"/></font>
+    <font><b/><sz val="{banner:.1}"/><color rgb="FFFFFFFF"/><name val="{f}"/></font>
+    <font><i/><sz val="{sub:.1}"/><color rgb="FF{subfg}"/><name val="{f}"/></font>
+    <font><b/><sz val="{body:.1}"/><color rgb="FF{hfg}"/><name val="{f}"/></font>
+    <font><sz val="{body:.1}"/><color rgb="FF{ifg}"/><name val="{f}"/></font>
   </fonts>
   <fills count="8">
     <fill><patternFill patternType="none"/></fill>
     <fill><patternFill patternType="gray125"/></fill>
-    <fill><patternFill patternType="solid"><fgColor rgb="FF0F172A"/><bgColor indexed="64"/></patternFill></fill>
-    <fill><patternFill patternType="solid"><fgColor rgb="FFF1F5F9"/><bgColor indexed="64"/></patternFill></fill>
-    <fill><patternFill patternType="solid"><fgColor rgb="FFDBEAFE"/><bgColor indexed="64"/></patternFill></fill>
-    <fill><patternFill patternType="solid"><fgColor rgb="FF1E3A8A"/><bgColor indexed="64"/></patternFill></fill>
-    <fill><patternFill patternType="solid"><fgColor rgb="FFECFDF5"/><bgColor indexed="64"/></patternFill></fill>
-    <fill><patternFill patternType="solid"><fgColor rgb="FFEFF6FF"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF{pdark}"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF{tfill}"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF{subfill}"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF{pacc}"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF{hfill}"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF{ifill}"/><bgColor indexed="64"/></patternFill></fill>
   </fills>
   <borders count="3">
     <border><left/><right/><top/><bottom/><diagonal/></border>
-    <border><left/><right/><top style="thin"><color rgb="FF334155"/></top><bottom style="double"><color rgb="FF0F172A"/></bottom><diagonal/></border>
-    <border><left/><right/><top style="thin"><color rgb="FF334155"/></top><bottom style="thin"><color rgb="FF334155"/></bottom><diagonal/></border>
+    <border><left/><right/><top style="thin"><color rgb="FF{bcol}"/></top><bottom style="double"><color rgb="FF{pdark}"/></bottom><diagonal/></border>
+    <border><left/><right/><top style="thin"><color rgb="FF{bcol}"/></top><bottom style="thin"><color rgb="FF{bcol}"/></bottom><diagonal/></border>
   </borders>
   <cellStyleXfs count="1">
     <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
@@ -122,7 +213,67 @@ const STYLES_XML: &str = r##"<?xml version="1.0" encoding="UTF-8" standalone="ye
   <cellStyles count="1">
     <cellStyle name="Normal" xfId="0" builtinId="0"/>
   </cellStyles>
-</styleSheet>"##;
+</styleSheet>"##,
+        pdark = palette.primary_dark,
+        pacc = palette.primary_accent,
+        subfill = palette.subtitle_fill,
+        subfg = palette.subtitle_fg,
+        tfill = palette.total_fill,
+        hfill = palette.highlight_fill,
+        hfg = palette.highlight_fg,
+        ifill = palette.input_fill,
+        ifg = palette.input_fg,
+        bcol = palette.border_color,
+    )
+}
+
+fn build_theme_xml(palette: &ExcelThemePalette, font_name: &str) -> String {
+    let f = escape_xml_attr(font_name);
+    format!(
+        r##"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="{tname}">
+  <a:themeElements>
+    <a:clrScheme name="{tname}">
+      <a:dk1><a:srgbClr val="0F172A"/></a:dk1>
+      <a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="{pdark}"/></a:dk2>
+      <a:lt2><a:srgbClr val="{tfill}"/></a:lt2>
+      <a:accent1><a:srgbClr val="{pacc}"/></a:accent1>
+      <a:accent2><a:srgbClr val="{hfg}"/></a:accent2>
+      <a:accent3><a:srgbClr val="{ifg}"/></a:accent3>
+      <a:accent4><a:srgbClr val="D97706"/></a:accent4>
+      <a:accent5><a:srgbClr val="7C3AED"/></a:accent5>
+      <a:accent6><a:srgbClr val="0891B2"/></a:accent6>
+      <a:hlink><a:srgbClr val="{ifg}"/></a:hlink>
+      <a:folHlink><a:srgbClr val="6D28D9"/></a:folHlink>
+    </a:clrScheme>
+    <a:fontScheme name="{tname}">
+      <a:majorFont><a:latin typeface="{f}"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont>
+      <a:minorFont><a:latin typeface="{f}"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont>
+    </a:fontScheme>
+    <a:fmtScheme name="Office">
+      <a:fillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:fillStyleLst>
+      <a:lnStyleLst><a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln></a:lnStyleLst>
+      <a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst>
+      <a:bgFillStyleLst><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst>
+    </a:fmtScheme>
+  </a:themeElements>
+</a:theme>"##,
+        tname = palette.name,
+        pdark = palette.primary_dark,
+        pacc = palette.primary_accent,
+        tfill = palette.total_fill,
+        hfg = palette.highlight_fg,
+        ifg = palette.input_fg,
+    )
+}
+
+fn escape_xml_attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
 
 fn style_name_to_id(name: &str) -> Option<usize> {
     match name.trim().to_ascii_lowercase().as_str() {
@@ -151,15 +302,41 @@ fn style_name_to_id(name: &str) -> Option<usize> {
     }
 }
 
-/// Apply board-ready styles, merged headers, number formats, column widths, and frozen panes onto an XLSX package.
+/// Apply board-ready styles, Excel theme XML, font/size preferences, merged headers, column widths, row heights, and frozen panes.
 pub fn apply_create_styles(
     xlsx_bytes: &[u8],
     sheet_styles: &BTreeMap<String, SheetStyleSpec>,
     col_content_widths: &BTreeMap<String, BTreeMap<u32, usize>>,
+    workbook_theme: Option<&str>,
+    workbook_font: Option<&str>,
+    workbook_font_size: Option<f64>,
 ) -> Result<Vec<u8>> {
-    if sheet_styles.is_empty() {
+    if sheet_styles.is_empty()
+        && workbook_theme.is_none()
+        && workbook_font.is_none()
+        && workbook_font_size.is_none()
+    {
         return Ok(xlsx_bytes.to_vec());
     }
+
+    let first_theme = sheet_styles
+        .values()
+        .find_map(|s| s.theme.as_deref())
+        .or(workbook_theme);
+    let first_font = sheet_styles
+        .values()
+        .find_map(|s| s.font_name.as_deref())
+        .or(workbook_font)
+        .unwrap_or("Calibri");
+    let first_size = sheet_styles
+        .values()
+        .find_map(|s| s.font_size)
+        .or(workbook_font_size)
+        .unwrap_or(11.0);
+
+    let palette = resolve_theme_palette(first_theme);
+    let styles_xml = build_styles_xml(&palette, first_font, first_size);
+    let theme_xml = build_theme_xml(&palette, first_font);
 
     let inv = inspect_zip_package(xlsx_bytes)?;
     let path_to_sheet: BTreeMap<String, String> = inv
@@ -170,14 +347,17 @@ pub fn apply_create_styles(
 
     let mut archive = ZipArchive::new(Cursor::new(xlsx_bytes))?;
     let mut has_styles_part = false;
+    let mut has_theme_part = false;
     for i in 0..archive.len() {
-        if archive.by_index(i)?.name() == "xl/styles.xml" {
+        let nm = archive.by_index(i)?.name().to_string();
+        if nm == "xl/styles.xml" {
             has_styles_part = true;
-            break;
+        } else if nm == "xl/theme/theme1.xml" {
+            has_theme_part = true;
         }
     }
 
-    let mut out_buf = Vec::with_capacity(xlsx_bytes.len() + 8192);
+    let mut out_buf = Vec::with_capacity(xlsx_bytes.len() + 12_288);
     {
         let mut writer = ZipWriter::new(Cursor::new(&mut out_buf));
         let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
@@ -188,17 +368,28 @@ pub fn apply_create_styles(
 
             if name == "xl/styles.xml" {
                 writer.start_file(&name, opts)?;
-                writer.write_all(STYLES_XML.as_bytes())?;
+                writer.write_all(styles_xml.as_bytes())?;
+                continue;
+            }
+            if name == "xl/theme/theme1.xml" {
+                writer.start_file(&name, opts)?;
+                writer.write_all(theme_xml.as_bytes())?;
                 continue;
             }
 
-            if !has_styles_part && name == "[Content_Types].xml" {
+            if name == "[Content_Types].xml" && (!has_styles_part || !has_theme_part) {
                 let mut xml = String::new();
                 file.read_to_string(&mut xml)?;
-                if !xml.contains("/xl/styles.xml") {
+                if !has_styles_part && !xml.contains("/xl/styles.xml") {
                     xml = xml.replace(
                         "</Types>",
                         r#"<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>"#,
+                    );
+                }
+                if !has_theme_part && !xml.contains("/xl/theme/theme1.xml") {
+                    xml = xml.replace(
+                        "</Types>",
+                        r#"<Override PartName="/xl/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/></Types>"#,
                     );
                 }
                 writer.start_file(&name, opts)?;
@@ -206,13 +397,19 @@ pub fn apply_create_styles(
                 continue;
             }
 
-            if !has_styles_part && name == "xl/_rels/workbook.xml.rels" {
+            if name == "xl/_rels/workbook.xml.rels" && (!has_styles_part || !has_theme_part) {
                 let mut xml = String::new();
                 file.read_to_string(&mut xml)?;
-                if !xml.contains("styles.xml") {
+                if !has_styles_part && !xml.contains("styles.xml") {
                     xml = xml.replace(
                         "</Relationships>",
                         r#"<Relationship Id="rIdStyles99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#,
+                    );
+                }
+                if !has_theme_part && !xml.contains("theme/theme1.xml") {
+                    xml = xml.replace(
+                        "</Relationships>",
+                        r#"<Relationship Id="rIdTheme98" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/></Relationships>"#,
                     );
                 }
                 writer.start_file(&name, opts)?;
@@ -237,7 +434,11 @@ pub fn apply_create_styles(
 
         if !has_styles_part {
             writer.start_file("xl/styles.xml", opts)?;
-            writer.write_all(STYLES_XML.as_bytes())?;
+            writer.write_all(styles_xml.as_bytes())?;
+        }
+        if !has_theme_part {
+            writer.start_file("xl/theme/theme1.xml", opts)?;
+            writer.write_all(theme_xml.as_bytes())?;
         }
         writer.finish()?;
     }
@@ -250,7 +451,6 @@ fn style_worksheet_xml(
     spec: &SheetStyleSpec,
     content_widths: Option<&BTreeMap<u32, usize>>,
 ) -> String {
-    // Expand format ranges into (row, col) -> style_id
     let mut cell_style_map: BTreeMap<(u32, u32), usize> = BTreeMap::new();
     for (range_str, fmt_name) in &spec.formats {
         let Some(sid) = style_name_to_id(fmt_name) else {
@@ -301,7 +501,42 @@ fn style_worksheet_xml(
     }
     working.push_str(&xml[pos..]);
 
-    // 2. Inject <sheetViews> frozen pane if requested (`freeze_row` overrides `freeze_header`)
+    // 1b. Inject explicit <row ht="..." customHeight="1"> when requested
+    if !spec.row_heights.is_empty() {
+        let mut out = String::with_capacity(working.len() + 256);
+        let mut rpos = 0usize;
+        while let Some(rel) = working[rpos..].find("<row ") {
+            let start = rpos + rel;
+            out.push_str(&working[rpos..start]);
+            let Some(gt_rel) = working[start..].find('>') else {
+                out.push_str(&working[start..]);
+                rpos = working.len();
+                break;
+            };
+            let end = start + gt_rel;
+            let tag = &working[start..=end];
+            if let Some(r_str) = extract_attr(tag, "r")
+                && let Ok(r_num) = r_str.parse::<u32>()
+                && let Some(&ht) = spec.row_heights.get(&r_num)
+                && !tag.contains(" ht=")
+            {
+                if let Some(prefix) = tag.strip_suffix("/>") {
+                    out.push_str(&format!(r#"{prefix} ht="{ht:.1}" customHeight="1"/>"#));
+                } else if let Some(prefix) = tag.strip_suffix('>') {
+                    out.push_str(&format!(r#"{prefix} ht="{ht:.1}" customHeight="1">"#));
+                } else {
+                    out.push_str(tag);
+                }
+            } else {
+                out.push_str(tag);
+            }
+            rpos = end + 1;
+        }
+        out.push_str(&working[rpos..]);
+        working = out;
+    }
+
+    // 2. Inject <sheetViews> frozen pane if requested
     let freeze_split = spec
         .freeze_row
         .filter(|&r| r > 0)

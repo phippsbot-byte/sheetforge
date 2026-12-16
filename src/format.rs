@@ -10,6 +10,8 @@ pub struct FontStyle {
     pub bold: bool,
     pub italic: bool,
     pub color: Option<String>,
+    pub name: Option<String>,
+    pub size_pt: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -27,6 +29,7 @@ pub struct XfEntry {
     pub fill_id: usize,
     pub border_id: usize,
     pub align: Option<String>,
+    pub wrap_text: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -36,6 +39,9 @@ pub struct CellVisualStyle {
     pub bold: bool,
     pub italic: bool,
     pub align: Option<String>,
+    pub wrap_text: bool,
+    pub font_name: Option<String>,
+    pub font_size_pt: Option<f64>,
     pub border_top: Option<String>,
     pub border_bottom: Option<String>,
     pub border_left: Option<String>,
@@ -60,6 +66,7 @@ impl StyleRegistry {
         let Ok(mut archive) = ZipArchive::new(Cursor::new(bytes)) else {
             return reg;
         };
+        let theme_palette = parse_workbook_theme_palette(&mut archive);
         let Ok(mut file) = archive.by_name("xl/styles.xml") else {
             return reg;
         };
@@ -102,7 +109,17 @@ impl StyleRegistry {
                     }
                     b"color" if cur_font.is_some() => {
                         if let Some(ref mut f) = cur_font {
-                            f.color = parse_xl_color(&e);
+                            f.color = parse_xl_color(&e, &theme_palette);
+                        }
+                    }
+                    b"sz" if cur_font.is_some() => {
+                        if let Some(ref mut f) = cur_font {
+                            f.size_pt = attr_f64(&e, b"val");
+                        }
+                    }
+                    b"name" if cur_font.is_some() => {
+                        if let Some(ref mut f) = cur_font {
+                            f.name = attr_str(&e, b"val");
                         }
                     }
                     b"fill" if in_fills => {
@@ -120,7 +137,7 @@ impl StyleRegistry {
                         }
                     }
                     b"fgColor" if in_fills && cur_fill_solid => {
-                        cur_fill_color = parse_xl_color(&e);
+                        cur_fill_color = parse_xl_color(&e, &theme_palette);
                     }
                     b"border" if in_borders => cur_border = Some(BorderStyle::default()),
                     b"top" | b"bottom" | b"left" | b"right" if cur_border.is_some() => {
@@ -130,13 +147,7 @@ impl StyleRegistry {
                         cur_xf = Some(parse_xf_attrs(&e));
                     }
                     b"alignment" if cur_xf.is_some() => {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"horizontal"
-                                && let Ok(v) = attr.unescape_value()
-                            {
-                                cur_xf.as_mut().unwrap().align = Some(v.into_owned());
-                            }
-                        }
+                        apply_alignment_attrs(&e, cur_xf.as_mut().unwrap());
                     }
                     _ => {}
                 },
@@ -154,11 +165,21 @@ impl StyleRegistry {
                     }
                     b"color" if cur_font.is_some() => {
                         if let Some(ref mut f) = cur_font {
-                            f.color = parse_xl_color(&e);
+                            f.color = parse_xl_color(&e, &theme_palette);
+                        }
+                    }
+                    b"sz" if cur_font.is_some() => {
+                        if let Some(ref mut f) = cur_font {
+                            f.size_pt = attr_f64(&e, b"val");
+                        }
+                    }
+                    b"name" if cur_font.is_some() => {
+                        if let Some(ref mut f) = cur_font {
+                            f.name = attr_str(&e, b"val");
                         }
                     }
                     b"fgColor" if in_fills && cur_fill_solid => {
-                        cur_fill_color = parse_xl_color(&e);
+                        cur_fill_color = parse_xl_color(&e, &theme_palette);
                     }
                     b"fill" if in_fills => reg.fills.push(None),
                     b"font" if in_fonts => reg.fonts.push(FontStyle::default()),
@@ -170,13 +191,7 @@ impl StyleRegistry {
                         reg.xfs.push(parse_xf_attrs(&e));
                     }
                     b"alignment" if cur_xf.is_some() => {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"horizontal"
-                                && let Ok(v) = attr.unescape_value()
-                            {
-                                cur_xf.as_mut().unwrap().align = Some(v.into_owned());
-                            }
-                        }
+                        apply_alignment_attrs(&e, cur_xf.as_mut().unwrap());
                     }
                     _ => {}
                 },
@@ -270,6 +285,9 @@ impl StyleRegistry {
             bold: font.map(|f| f.bold).unwrap_or(false),
             italic: font.map(|f| f.italic).unwrap_or(false),
             align: xf.align.clone(),
+            wrap_text: xf.wrap_text,
+            font_name: font.and_then(|f| f.name.clone()),
+            font_size_pt: font.and_then(|f| f.size_pt),
             border_top: border.and_then(|b| b.top.clone()),
             border_bottom: border.and_then(|b| b.bottom.clone()),
             border_left: border.and_then(|b| b.left.clone()),
@@ -371,7 +389,147 @@ fn apply_border_side(e: &quick_xml::events::BytesStart<'_>, border: &mut BorderS
     }
 }
 
-fn parse_xl_color(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
+fn attr_str(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == key
+            && let Ok(v) = attr.unescape_value()
+        {
+            return Some(v.into_owned());
+        }
+    }
+    None
+}
+
+fn attr_f64(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<f64> {
+    attr_str(e, key)?.parse::<f64>().ok()
+}
+
+fn apply_alignment_attrs(e: &quick_xml::events::BytesStart<'_>, xf: &mut XfEntry) {
+    for attr in e.attributes().flatten() {
+        match attr.key.as_ref() {
+            b"horizontal" => {
+                if let Ok(v) = attr.unescape_value() {
+                    xf.align = Some(v.into_owned());
+                }
+            }
+            b"wrapText" => {
+                if let Ok(v) = attr.unescape_value()
+                    && (v == "1" || v.eq_ignore_ascii_case("true"))
+                {
+                    xf.wrap_text = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Default Office 2013+ theme palette (lt1, dk1, lt2, dk2, accent1..6, hlink, folHlink).
+const DEFAULT_THEME_PALETTE: [[u8; 3]; 12] = [
+    [255, 255, 255], // 0: lt1
+    [0, 0, 0],       // 1: dk1
+    [231, 230, 230], // 2: lt2
+    [68, 84, 106],   // 3: dk2
+    [68, 114, 196],  // 4: accent1
+    [237, 125, 49],  // 5: accent2
+    [165, 165, 165], // 6: accent3
+    [255, 192, 0],   // 7: accent4
+    [91, 155, 213],  // 8: accent5
+    [112, 173, 71],  // 9: accent6
+    [5, 99, 193],    // 10: hlink
+    [149, 79, 114],  // 11: folHlink
+];
+
+fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
+    let h = hex.trim().trim_start_matches('#');
+    let s = if h.len() == 8 { &h[2..8] } else if h.len() == 6 { h } else { return None };
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+/// Parse real OOXML theme colors from `xl/theme/theme1.xml` (`<a:clrScheme>`).
+fn parse_workbook_theme_palette(archive: &mut ZipArchive<Cursor<&[u8]>>) -> [[u8; 3]; 12] {
+    let mut palette = DEFAULT_THEME_PALETTE;
+    let Ok(mut file) = archive.by_name("xl/theme/theme1.xml") else {
+        return palette;
+    };
+    let mut xml = String::new();
+    if file.read_to_string(&mut xml).is_err() {
+        return palette;
+    }
+
+    let mut reader = Reader::from_str(&xml);
+    let mut buf = Vec::new();
+    let mut in_clr_scheme = false;
+    let mut cur_slot: Option<usize> = None;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => match e.local_name().as_ref() {
+                b"clrScheme" => in_clr_scheme = true,
+                slot if in_clr_scheme => {
+                    cur_slot = match slot {
+                        b"lt1" => Some(0),
+                        b"dk1" => Some(1),
+                        b"lt2" => Some(2),
+                        b"dk2" => Some(3),
+                        b"accent1" => Some(4),
+                        b"accent2" => Some(5),
+                        b"accent3" => Some(6),
+                        b"accent4" => Some(7),
+                        b"accent5" => Some(8),
+                        b"accent6" => Some(9),
+                        b"hlink" => Some(10),
+                        b"folHlink" => Some(11),
+                        _ => cur_slot,
+                    };
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(e)) if in_clr_scheme && cur_slot.is_some() => {
+                let slot = cur_slot.unwrap();
+                match e.local_name().as_ref() {
+                    b"srgbClr" => {
+                        if let Some(val) = attr_str(&e, b"val")
+                            && let Some(rgb) = parse_hex_rgb(&val)
+                        {
+                            palette[slot] = rgb;
+                        }
+                    }
+                    b"sysClr" => {
+                        if let Some(val) = attr_str(&e, b"lastClr")
+                            && let Some(rgb) = parse_hex_rgb(&val)
+                        {
+                            palette[slot] = rgb;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(e)) => match e.local_name().as_ref() {
+                b"clrScheme" => break,
+                b"lt1" | b"dk1" | b"lt2" | b"dk2" | b"accent1" | b"accent2" | b"accent3"
+                | b"accent4" | b"accent5" | b"accent6" | b"hlink" | b"folHlink" => {
+                    cur_slot = None;
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    palette
+}
+
+fn parse_xl_color(
+    e: &quick_xml::events::BytesStart<'_>,
+    theme_palette: &[[u8; 3]; 12],
+) -> Option<String> {
     let mut rgb = None;
     let mut theme = None;
     let mut tint = 0.0_f64;
@@ -413,20 +571,7 @@ fn parse_xl_color(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
         }
     }
     if let Some(t_idx) = theme {
-        // Office 2013+ default theme palette
-        let base: [u8; 3] = match t_idx {
-            0 => [255, 255, 255],
-            1 => [0, 0, 0],
-            2 => [231, 230, 230],
-            3 => [68, 84, 106],
-            4 => [68, 114, 196],
-            5 => [237, 125, 49],
-            6 => [165, 165, 165],
-            7 => [255, 192, 0],
-            8 => [91, 155, 213],
-            9 => [112, 173, 71],
-            _ => return None,
-        };
+        let base = *theme_palette.get(t_idx)?;
         let apply_tint = |ch: u8| -> u8 {
             let v = ch as f64;
             let out = if tint < 0.0 {

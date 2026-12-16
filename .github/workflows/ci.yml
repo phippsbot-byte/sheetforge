@@ -9,8 +9,9 @@ jobs:
   test:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-14, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -19,5 +20,9 @@ jobs:
         run: cargo test --verbose
       - name: Build release binary
         run: cargo build --release
-      - name: Smoke test CLI
+      - name: Smoke test CLI (Unix)
+        if: runner.os != 'Windows'
         run: ./target/release/sheetforge --help
+      - name: Smoke test CLI (Windows)
+        if: runner.os == 'Windows'
+        run: .\target\release\sheetforge.exe --help

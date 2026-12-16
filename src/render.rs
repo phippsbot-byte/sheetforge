@@ -23,6 +23,16 @@ pub struct RenderCell {
     pub visual: CellVisualStyle,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct RenderPrefs {
+    /// Preferred font family override (e.g. "Helvetica Neue", "Aptos", "Calibri", "Arial", "Georgia")
+    pub font_family: Option<String>,
+    /// Preferred base font size in px (default 11.5; scales workbook sizes proportionally)
+    pub font_size: Option<f64>,
+    /// Chrome theme for screenshot canvas/banner: "navy" (default), "light", "dark", "emerald", "crimson", "slate"
+    pub theme: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RenderGrid {
     pub title: String,
@@ -33,8 +43,10 @@ pub struct RenderGrid {
     pub end_col: u32,
     pub cells: BTreeMap<(u32, u32), RenderCell>,
     pub col_widths: BTreeMap<u32, f64>,
+    pub row_heights: BTreeMap<u32, f64>,
     pub merged_ranges: Vec<(u32, u32, u32, u32)>,
     pub show_formulas: bool,
+    pub prefs: RenderPrefs,
 }
 
 fn escape_svg(s: &str) -> String {
@@ -143,6 +155,10 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
         col_px.insert(c, px);
     }
 
+    let base_font_px = grid.prefs.font_size.unwrap_or(11.5).clamp(8.5, 22.0);
+    let font_scale = base_font_px / 11.5;
+    let default_row_h: f64 = (row_h * font_scale).clamp(22.0, 48.0);
+
     // Check if workbook has explicit native styling (fills/borders/bold)
     let has_native_styles = grid.cells.values().any(|c| {
         c.visual.bg_color.is_some()
@@ -152,9 +168,92 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
             || c.visual.border_top.is_some()
     });
 
+    // Compute dynamic per-row heights from Excel <row ht="..."> AND wrapText="1" content
+    let mut row_h_px: BTreeMap<u32, f64> = BTreeMap::new();
+    for r in grid.start_row..=grid.end_row {
+        let mut h = grid
+            .row_heights
+            .get(&r)
+            .map(|&ht_pt| (ht_pt * 1.42 * font_scale).clamp(20.0, 180.0))
+            .unwrap_or(default_row_h);
+
+        // Auto-expand rows containing wrapText="1" cells (single-row cells)
+        for c in grid.start_col..=grid.end_col {
+            if merge_covered.contains(&(r, c)) {
+                continue;
+            }
+            let Some(cell) = grid.cells.get(&(r, c)) else {
+                continue;
+            };
+            if !cell.visual.wrap_text || cell.display.is_empty() {
+                continue;
+            }
+            let (sw, is_multi_row_merge) = if let Some(&(mr2, mc2)) = merge_spans.get(&(r, c)) {
+                let w: f64 = (c..=mc2).map(|cc| col_px[&cc]).sum();
+                (w, mr2 > r)
+            } else {
+                (col_px[&c], false)
+            };
+            if is_multi_row_merge {
+                continue;
+            }
+            let char_px = 6.6 * font_scale;
+            let max_c = ((sw - 14.0) / char_px).floor().max(6.0) as usize;
+            let n_lines = wrap_text_lines(&cell.display, max_c, 6).len().max(1);
+            if n_lines > 1 {
+                let needed_h = (n_lines as f64) * (15.0 * font_scale) + 10.0;
+                h = h.max(needed_h.min(130.0));
+            }
+        }
+        row_h_px.insert(r, h);
+    }
+
+    // Chrome colors by user theme preference
+    let (canvas_bg, banner_bg, banner_title_fg, banner_stat_fg, header_bg, header_fg) =
+        match grid.prefs.theme.as_deref().unwrap_or("navy").to_ascii_lowercase().as_str() {
+            "dark" => ("#0b1120", "#1e293b", "#f8fafc", "#94a3b8", "#334155", "#e2e8f0"),
+            "light" | "minimal" => ("#ffffff", "#f1f5f9", "#0f172a", "#475569", "#f8fafc", "#334155"),
+            "emerald" | "forest" => ("#f0fdf4", "#064e3b", "#f8fafc", "#a7f3d0", "#d1fae5", "#064e3b"),
+            "crimson" | "burgundy" => ("#fef2f2", "#7f1d1d", "#f8fafc", "#fecaca", "#fee2e2", "#7f1d1d"),
+            "slate" | "wallstreet" => ("#f8fafc", "#1e293b", "#f8fafc", "#cbd5e1", "#e2e8f0", "#1e293b"),
+            "modern" | "aptos" | "teal" => ("#f0f9ff", "#0f4c5c", "#f8fafc", "#bae6fd", "#e0f2fe", "#0c4a6e"),
+            _ => ("#f8fafc", "#0f172a", "#f8fafc", "#94a3b8", "#e2e8f0", "#334155"),
+        };
+
+    // Font family stack (honors --font preference, else workbook majority font, else clean system sans)
+    let wb_font = {
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for c in grid.cells.values() {
+            if let Some(ref f) = c.visual.font_name {
+                let trimmed = f.trim();
+                if !trimmed.is_empty() {
+                    *counts.entry(trimmed).or_insert(0) += 1;
+                }
+            }
+        }
+        counts
+            .into_iter()
+            .max_by_key(|&(_, n)| n)
+            .map(|(f, _)| f)
+    };
+    let pref_font = grid
+        .prefs
+        .font_family
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .or(wb_font);
+    let font_stack = if let Some(pf) = pref_font {
+        format!(
+            "\"{}\", -apple-system, BlinkMacSystemFont, \"Helvetica Neue\", Arial, sans-serif",
+            escape_svg(pf)
+        )
+    } else {
+        "-apple-system, BlinkMacSystemFont, \"SF Pro Text\", \"Helvetica Neue\", Arial, sans-serif".to_string()
+    };
+
     let grid_w: f64 = row_header_w + col_px.values().sum::<f64>();
-    let n_rows = (grid.end_row.saturating_sub(grid.start_row) + 1) as f64;
-    let grid_h: f64 = col_header_h + n_rows * row_h;
+    let grid_h: f64 = col_header_h + row_h_px.values().sum::<f64>();
 
     let total_w = (grid_w + pad * 2.0).ceil();
     let total_h = (banner_h + grid_h + pad * 2.0 + 18.0).ceil();
@@ -171,11 +270,11 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">
 <defs>
   <style>
-    .font {{ font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif; }}
+    .font {{ font-family: {font_stack}; }}
     .mono {{ font-family: "SF Mono", Menlo, Monaco, Consolas, monospace; }}
   </style>
 </defs>
-<rect x="0" y="0" width="{w}" height="{h}" fill="#f8fafc"/>
+<rect x="0" y="0" width="{w}" height="{h}" fill="{canvas_bg}"/>
 "##,
         w = total_w,
         h = total_h
@@ -183,9 +282,9 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
 
     // Top summary banner (2-line layout so title and stats never collide on narrow sheets)
     svg.push_str(&format!(
-        r##"<rect x="{pad}" y="{pad}" width="{grid_w}" height="{banner_h}" rx="8" fill="#0f172a"/>
-<text x="{tx}" y="{ty1}" class="font" font-size="13.5" font-weight="700" fill="#f8fafc">{title}</text>
-<text x="{tx}" y="{ty2}" class="mono" font-size="11" fill="#94a3b8">{stats}</text>
+        r##"<rect x="{pad}" y="{pad}" width="{grid_w}" height="{banner_h}" rx="8" fill="{banner_bg}"/>
+<text x="{tx}" y="{ty1}" class="font" font-size="13.5" font-weight="700" fill="{banner_title_fg}">{title}</text>
+<text x="{tx}" y="{ty2}" class="mono" font-size="11" fill="{banner_stat_fg}">{stats}</text>
 "##,
         tx = pad + 14.0,
         ty1 = pad + 23.0,
@@ -208,7 +307,7 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
 
     // Corner header cell
     svg.push_str(&format!(
-        r##"<rect x="{origin_x}" y="{origin_y}" width="{row_header_w}" height="{col_header_h}" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="1"/>
+        r##"<rect x="{origin_x}" y="{origin_y}" width="{row_header_w}" height="{col_header_h}" fill="{header_bg}" stroke="#cbd5e1" stroke-width="1"/>
 "##
     ));
 
@@ -218,8 +317,8 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
         let w = col_px[&c];
         let label = col_to_letters(c);
         svg.push_str(&format!(
-            r##"<rect x="{x:.1}" y="{origin_y:.1}" width="{w:.1}" height="{col_header_h:.1}" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="1"/>
-<text x="{cx:.1}" y="{cy:.1}" class="mono" font-size="11" font-weight="700" fill="#334155" text-anchor="middle">{label}</text>
+            r##"<rect x="{x:.1}" y="{origin_y:.1}" width="{w:.1}" height="{col_header_h:.1}" fill="{header_bg}" stroke="#cbd5e1" stroke-width="1"/>
+<text x="{cx:.1}" y="{cy:.1}" class="mono" font-size="11" font-weight="700" fill="{header_fg}" text-anchor="middle">{label}</text>
 "##,
             cx = x + w / 2.0,
             cy = origin_y + 18.0
@@ -227,7 +326,7 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
         x += w;
     }
 
-    // Rows — precompute column X offsets for exact merged-cell geometry
+    // Precompute column X and row Y offsets for exact merged-cell geometry
     let mut col_x: BTreeMap<u32, f64> = BTreeMap::new();
     {
         let mut cur_x = origin_x + row_header_w;
@@ -236,21 +335,30 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
             cur_x += col_px[&c];
         }
     }
+    let mut row_y: BTreeMap<u32, f64> = BTreeMap::new();
+    {
+        let mut cur_y = origin_y + col_header_h;
+        for r in grid.start_row..=grid.end_row {
+            row_y.insert(r, cur_y);
+            cur_y += row_h_px[&r];
+        }
+    }
 
     let mut border_overlay = String::new();
     let mut text_overlay = String::new();
 
     for (idx, r) in (grid.start_row..=grid.end_row).enumerate() {
-        let y = origin_y + col_header_h + (idx as f64) * row_h;
+        let y = row_y[&r];
+        let cur_row_h = row_h_px[&r];
         let is_header_row = !has_native_styles && r == grid.start_row && idx == 0;
 
         // Row number header
         svg.push_str(&format!(
-            r##"<rect x="{origin_x:.1}" y="{y:.1}" width="{row_header_w:.1}" height="{row_h:.1}" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+            r##"<rect x="{origin_x:.1}" y="{y:.1}" width="{row_header_w:.1}" height="{cur_row_h:.1}" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
 <text x="{rx:.1}" y="{ry:.1}" class="mono" font-size="10.5" fill="#64748b" text-anchor="middle">{r}</text>
 "##,
             rx = origin_x + row_header_w / 2.0,
-            ry = y + 17.0,
+            ry = y + cur_row_h / 2.0 + 4.0,
         ));
 
         for c in grid.start_col..=grid.end_col {
@@ -260,10 +368,10 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
             let cx = col_x[&c];
             let (span_w, span_h, is_merged) = if let Some(&(mr2, mc2)) = merge_spans.get(&(r, c)) {
                 let sw: f64 = (c..=mc2).map(|cc| col_px[&cc]).sum();
-                let sh: f64 = ((mr2 - r + 1) as f64) * row_h;
+                let sh: f64 = (r..=mr2).map(|rr| row_h_px[&rr]).sum();
                 (sw, sh, true)
             } else {
-                (col_px[&c], row_h, false)
+                (col_px[&c], cur_row_h, false)
             };
 
             let cell = grid.cells.get(&(r, c));
@@ -359,13 +467,21 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
                         "font"
                     };
 
+                    let cell_font_px = match cell.visual.font_size_pt {
+                        Some(pt) if (7.0..=24.0).contains(&pt) => {
+                            (base_font_px * (pt / 11.0)).clamp(9.0, 20.0)
+                        }
+                        _ => base_font_px,
+                    };
+                    let char_px = (if cell.is_number || grid.show_formulas { 7.1 } else { 6.8 })
+                        * (cell_font_px / 11.5);
+
                     // Excel text spillover: left-aligned non-numeric text spills across immediately
                     // adjacent empty cells on the same row instead of truncating into whitespace.
                     let mut text_avail_w = span_w;
                     let mut spilled = false;
                     if align == "left" && !cell.is_number && !grid.show_formulas && !is_merged {
-                        let char_px = 6.6;
-                        let needed_w = (raw_text.chars().count() as f64) * char_px + 16.0;
+                        let needed_w = (raw_text.chars().count() as f64) * char_px + 18.0;
                         if needed_w > text_avail_w {
                             let mut next_c = c + 1;
                             while next_c <= grid.end_col && text_avail_w < needed_w {
@@ -388,8 +504,6 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
                             }
                         }
                     }
-
-                    let char_px = if cell.is_number || grid.show_formulas { 7.1 } else { 6.6 };
                     let max_chars = ((text_avail_w - 14.0) / char_px).floor().max(3.0) as usize;
                     let (text_x, anchor) = match align {
                         "right" => (cx + span_w - 8.0, "end"),
@@ -399,25 +513,31 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
 
                     let target_buf = if spilled { &mut text_overlay } else { &mut svg };
 
-                    // Multi-line word wrap inside tall merged callout boxes (2+ rows high)
-                    if is_merged && span_h >= row_h * 1.8 && raw_text.chars().count() > max_chars {
-                        let max_lines = ((span_h - 10.0) / 15.0).floor().max(1.0) as usize;
+                    // Multi-line word wrap inside tall merged boxes OR cells with wrapText="1"
+                    let should_wrap = ((is_merged && span_h >= default_row_h * 1.7)
+                        || (cell.visual.wrap_text && span_h >= default_row_h * 1.35))
+                        && raw_text.chars().count() > max_chars;
+
+                    if should_wrap {
+                        let line_h = (cell_font_px * 1.32).max(13.5);
+                        let max_lines = ((span_h - 8.0) / line_h).floor().max(1.0) as usize;
                         let lines = wrap_text_lines(raw_text, max_chars, max_lines);
-                        let block_h = (lines.len() as f64) * 15.0;
-                        let start_y = y + ((span_h - block_h) / 2.0).max(4.0) + 11.5;
+                        let block_h = (lines.len() as f64) * line_h;
+                        let start_y = y + ((span_h - block_h) / 2.0).max(4.0) + cell_font_px * 0.95;
                         for (li, line) in lines.iter().enumerate() {
-                            let ly = start_y + (li as f64) * 15.0;
+                            let ly = start_y + (li as f64) * line_h;
                             target_buf.push_str(&format!(
-                                r##"<text x="{text_x:.1}" y="{ly:.1}" class="{cls}" font-size="11.0" font-weight="{weight}" font-style="{font_style}" fill="{fill}" text-anchor="{anchor}">{txt}</text>
+                                r##"<text x="{text_x:.1}" y="{ly:.1}" class="{cls}" font-size="{fs:.1}" font-weight="{weight}" font-style="{font_style}" fill="{fill}" text-anchor="{anchor}">{txt}</text>
 "##,
+                                fs = (cell_font_px * 0.96).max(9.0),
                                 txt = escape_svg(line)
                             ));
                         }
                     } else {
                         let text = truncate_to_chars(raw_text, max_chars);
-                        let ty = y + span_h / 2.0 + 4.5;
+                        let ty = y + span_h / 2.0 + cell_font_px * 0.36;
                         target_buf.push_str(&format!(
-                            r##"<text x="{text_x:.1}" y="{ty:.1}" class="{cls}" font-size="11.5" font-weight="{weight}" font-style="{font_style}" fill="{fill}" text-anchor="{anchor}">{txt}</text>
+                            r##"<text x="{text_x:.1}" y="{ty:.1}" class="{cls}" font-size="{cell_font_px:.1}" font-weight="{weight}" font-style="{font_style}" fill="{fill}" text-anchor="{anchor}">{txt}</text>
 "##,
                             txt = escape_svg(&text)
                         ));
@@ -529,15 +649,20 @@ fn is_very_light_hex(hex: &str) -> bool {
     }
 }
 
-fn load_fast_usvg_options() -> resvg::usvg::Options<'static> {
+fn load_fast_usvg_options(extra_font: Option<&str>) -> resvg::usvg::Options<'static> {
     let mut opt = resvg::usvg::Options::default();
     let db = opt.fontdb_mut();
 
-    // Fast path: load only core sans + mono system fonts (<1 ms vs ~50-100 ms full system scan)
+    // Fast path: load core sans + mono fonts (<1 ms vs ~50-100 ms full system scan)
     let candidates = [
         "/System/Library/Fonts/HelveticaNeue.ttc",
         "/System/Library/Fonts/Helvetica.ttc",
         "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/Avenir.ttc",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Georgia.ttf",
+        "/System/Library/Fonts/Supplemental/Georgia Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
@@ -545,6 +670,13 @@ fn load_fast_usvg_options() -> resvg::usvg::Options<'static> {
         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+        "C:\\Windows\\Fonts\\segoeuib.ttf",
+        "C:\\Windows\\Fonts\\calibri.ttf",
+        "C:\\Windows\\Fonts\\calibrib.ttf",
+        "C:\\Windows\\Fonts\\arial.ttf",
+        "C:\\Windows\\Fonts\\arialbd.ttf",
+        "C:\\Windows\\Fonts\\consola.ttf",
     ];
     let mut loaded = 0usize;
     for path in candidates {
@@ -552,7 +684,15 @@ fn load_fast_usvg_options() -> resvg::usvg::Options<'static> {
             loaded += 1;
         }
     }
-    if loaded == 0 {
+    // If user explicitly requested a custom font not in core fast-load set, load system fonts so it renders accurately
+    let needs_full_scan = extra_font.is_some_and(|f| {
+        let low = f.to_ascii_lowercase();
+        !matches!(
+            low.as_str(),
+            "helvetica" | "helvetica neue" | "arial" | "georgia" | "avenir" | "menlo" | "segoe ui" | "calibri" | ""
+        )
+    });
+    if loaded == 0 || needs_full_scan {
         db.load_system_fonts();
     } else {
         db.set_sans_serif_family("Helvetica Neue");
@@ -594,7 +734,7 @@ fn wrap_text_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String
 
 pub fn render_grid_to_png_bytes(grid: &RenderGrid) -> Result<Vec<u8>> {
     let svg = render_grid_to_svg(grid);
-    let opt = load_fast_usvg_options();
+    let opt = load_fast_usvg_options(grid.prefs.font_family.as_deref());
     let tree = resvg::usvg::Tree::from_str(&svg, &opt)
         .context("failed to parse generated SVG for PNG rasterization")?;
     let scale = 2.0_f32;
@@ -635,7 +775,7 @@ pub fn write_render_output(grid: &RenderGrid, out_path: &Path) -> Result<String>
         }
         "pdf" => {
             let svg = render_grid_to_svg(grid);
-            let opt = load_fast_usvg_options();
+            let opt = load_fast_usvg_options(grid.prefs.font_family.as_deref());
             let tree = resvg::usvg::Tree::from_str(&svg, &opt)
                 .context("failed to parse generated SVG for PDF export")?;
             let pdf_bytes = svg2pdf::to_pdf(

@@ -11,12 +11,18 @@ permissions:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-14
             target: aarch64-apple-darwin
+            ext: tar.gz
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -26,15 +32,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }}
-      - name: Package tarball
+      - name: Package tarball (Unix)
+        if: runner.os != 'Windows'
         run: |
           mkdir -p dist
           cp target/${{ matrix.target }}/release/sheetforge dist/
           tar -czf sheetforge-${{ github.ref_name }}-${{ matrix.target }}.tar.gz -C dist sheetforge
           shasum -a 256 sheetforge-${{ github.ref_name }}-${{ matrix.target }}.tar.gz > sheetforge-${{ github.ref_name }}-${{ matrix.target }}.sha256
+      - name: Package zip (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/sheetforge.exe dist/
+          Compress-Archive -Path dist/sheetforge.exe -DestinationPath sheetforge-${{ github.ref_name }}-${{ matrix.target }}.zip
+          $hash = (Get-FileHash sheetforge-${{ github.ref_name }}-${{ matrix.target }}.zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  sheetforge-${{ github.ref_name }}-${{ matrix.target }}.zip" | Out-File -Encoding ascii sheetforge-${{ github.ref_name }}-${{ matrix.target }}.sha256
       - name: Upload release assets
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            sheetforge-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+            sheetforge-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.ext }}
             sheetforge-${{ github.ref_name }}-${{ matrix.target }}.sha256

@@ -1,7 +1,7 @@
 ---
 name: sheetforge
 description: Use when editing, auditing, or building Excel workbooks.
-version: 0.5.0
+version: 0.7.0
 author: Phipps / Bolt
 license: MIT OR Apache-2.0
 metadata:
@@ -41,7 +41,9 @@ Use `sheetforge` (CLI or MCP `sheet_*` tools) instead of `openpyxl` or LibreOffi
   - Arbitrary multi-input / multi-output named packs: `sheetforge scenarios model.xlsx --spec scenarios.json` (MCP `sheet_scenarios`).
   - 1D/2D grids: `sheetforge whatif`.
   - Root solve: `sheetforge goalseek --target Model!F5=0 --vary Assumptions!B2 --apply out.xlsx`.
-- **Create board-ready workbooks from JSON:** `sheetforge create spec.json -o out.xlsx` supports merged banners (`merges`), `banner`/`subtitle`/`section`/`subtotal_currency`/`total_currency`/`highlight_currency`/`input_currency` styles, `freeze_row`, and auto-fitted column widths.
+- **Trace formula lineage across sheets:** `sheetforge trace model.xlsx "'DCF Valuation'!B25" --direction both --depth 4` (MCP `sheet_trace`) — unwinds cross-sheet precedents to root hardcoded assumptions (with row labels) and downstream dependents in milliseconds.
+- **Create board-ready themed workbooks:** `sheetforge create spec.json -o out.xlsx --theme emerald --font "Georgia" --font-size 12` emits real `xl/theme/theme1.xml` + `xl/styles.xml`. Themes: `navy` (default), `slate`/`wallstreet`, `emerald`, `crimson`, `monochrome`, `modern`/`aptos`. Supports `merges`, `banner`/`subtitle`/`section`/`subtotal_currency`/`total_currency`/`highlight_currency`/`input_currency` styles, `freeze_row`, `row_heights`, and `auto_width`.
+- **User typography & theme defaults:** Pass `--theme`, `--font`, `--font-size` on `create`/`photo`/`render` (or MCP `theme`/`font`/`font_size`) or set `SHEETFORGE_THEME`, `SHEETFORGE_FONT`, `SHEETFORGE_FONT_SIZE`.
 
 ## Pitfalls
 

@@ -72,6 +72,8 @@ pub struct SheetXmlInfo {
     pub cells: BTreeMap<(u32, u32), XmlCellMeta>,
     /// 1-based column index -> Excel character width
     pub col_widths: BTreeMap<u32, f64>,
+    /// 1-based row index -> Excel row height in points
+    pub row_heights: BTreeMap<u32, f64>,
     /// Merged cell rectangles (r1, c1, r2, c2) 1-based inclusive
     pub merged_ranges: Vec<(u32, u32, u32, u32)>,
 }
@@ -460,6 +462,32 @@ fn parse_sheet_xml(xml: &str, shared_strings: &[String]) -> SheetXmlInfo {
             Ok(Event::Start(e)) => {
                 let name = e.local_name();
                 match name.as_ref() {
+                    b"row" => {
+                        let mut r_idx = None;
+                        let mut ht = None;
+                        for attr in e.attributes().flatten() {
+                            match attr.key.as_ref() {
+                                b"r" => {
+                                    r_idx = attr
+                                        .unescape_value()
+                                        .ok()
+                                        .and_then(|s| s.parse::<u32>().ok());
+                                }
+                                b"ht" => {
+                                    ht = attr
+                                        .unescape_value()
+                                        .ok()
+                                        .and_then(|s| s.parse::<f64>().ok());
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let (Some(r), Some(h)) = (r_idx, ht)
+                            && h > 0.0
+                        {
+                            info.row_heights.insert(r, h);
+                        }
+                    }
                     b"c" => {
                         cur_coord = None;
                         cur_type = None;

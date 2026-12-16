@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::address::{format_a1, parse_cell_ref, parse_range_ref};
 use crate::format::StyleRegistry;
 use crate::render::{
-    CellHighlight, RenderCell, RenderGrid, render_grid_to_png_bytes, write_render_output,
+    CellHighlight, RenderCell, RenderGrid, RenderPrefs, render_grid_to_png_bytes,
+    write_render_output,
 };
 use crate::style_writer::{SheetStyleSpec, apply_create_styles};
 use crate::xml_patch::{
@@ -206,6 +207,15 @@ pub struct CreateSheetSpec {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateSpec {
+    /// Optional workbook-level Excel theme: "navy" (default), "slate", "emerald", "crimson", "monochrome", "modern"/"aptos"
+    #[serde(default)]
+    pub theme: Option<String>,
+    /// Optional workbook-level preferred font family (e.g. "Aptos", "Calibri", "Arial", "Helvetica Neue", "IBM Plex Sans")
+    #[serde(default)]
+    pub font_name: Option<String>,
+    /// Optional workbook-level base body font size in points (default 11.0)
+    #[serde(default)]
+    pub font_size: Option<f64>,
     pub sheets: Vec<CreateSheetSpec>,
 }
 
@@ -1159,6 +1169,7 @@ fn load_semantic_map(path: &Path) -> Result<BTreeMap<(String, u32, u32), (String
     Ok(out)
 }
 
+#[allow(dead_code)]
 pub fn render_file(
     path: &Path,
     range_spec: Option<&str>,
@@ -1175,9 +1186,20 @@ pub fn render_file_with_highlights(
     show_formulas: bool,
     highlights: Option<&BTreeMap<(String, u32, u32), CellHighlight>>,
 ) -> Result<RenderReport> {
+    render_file_with_prefs(path, range_spec, out_path, show_formulas, highlights, RenderPrefs::default())
+}
+
+pub fn render_file_with_prefs(
+    path: &Path,
+    range_spec: Option<&str>,
+    out_path: &Path,
+    show_formulas: bool,
+    highlights: Option<&BTreeMap<(String, u32, u32), CellHighlight>>,
+    prefs: RenderPrefs,
+) -> Result<RenderReport> {
     let t0 = Instant::now();
     let (grid, range_str, formulas_shown, errors_shown, overflow_risks_shown) =
-        build_render_grid(path, range_spec, show_formulas, highlights)?;
+        build_render_grid(path, range_spec, show_formulas, highlights, prefs)?;
     let fmt = write_render_output(&grid, out_path)?;
     Ok(RenderReport {
         input_path: path.display().to_string(),
@@ -1191,15 +1213,26 @@ pub fn render_file_with_highlights(
     })
 }
 
+#[allow(dead_code)]
 pub fn photo_png_bytes(
     path: &Path,
     range_spec: Option<&str>,
     show_formulas: bool,
     highlights: Option<&BTreeMap<(String, u32, u32), CellHighlight>>,
 ) -> Result<(Vec<u8>, RenderReport)> {
+    photo_png_bytes_with_prefs(path, range_spec, show_formulas, highlights, RenderPrefs::default())
+}
+
+pub fn photo_png_bytes_with_prefs(
+    path: &Path,
+    range_spec: Option<&str>,
+    show_formulas: bool,
+    highlights: Option<&BTreeMap<(String, u32, u32), CellHighlight>>,
+    prefs: RenderPrefs,
+) -> Result<(Vec<u8>, RenderReport)> {
     let t0 = Instant::now();
     let (grid, range_str, formulas_shown, errors_shown, overflow_risks_shown) =
-        build_render_grid(path, range_spec, show_formulas, highlights)?;
+        build_render_grid(path, range_spec, show_formulas, highlights, prefs)?;
     let bytes = render_grid_to_png_bytes(&grid)?;
     let report = RenderReport {
         input_path: path.display().to_string(),
@@ -1219,6 +1252,7 @@ fn build_render_grid(
     range_spec: Option<&str>,
     show_formulas: bool,
     highlights: Option<&BTreeMap<(String, u32, u32), CellHighlight>>,
+    prefs: RenderPrefs,
 ) -> Result<(RenderGrid, String, usize, usize, usize)> {
     let mut wb = open_workbook_auto(path)
         .with_context(|| format!("failed to open '{}'", path.display()))?;
@@ -1239,17 +1273,17 @@ fn build_render_grid(
     };
     let sheet_name = parsed.sheet.unwrap_or_else(|| sheet_names[0].clone());
 
-    let (col_widths, xml_cells, merged_ranges, style_reg) = if is_xlsx_family(path) {
+    let (col_widths, row_heights, xml_cells, merged_ranges, style_reg) = if is_xlsx_family(path) {
         let bytes = std::fs::read(path)?;
         let styles = StyleRegistry::from_xlsx_bytes(&bytes);
         let sheets_meta = parse_all_sheets_xml_meta(&bytes).ok();
         let sheet_meta = sheets_meta.and_then(|mut m| m.remove(&sheet_name));
         match sheet_meta {
-            Some(s) => (s.col_widths, s.cells, s.merged_ranges, styles),
-            None => (BTreeMap::new(), BTreeMap::new(), Vec::new(), styles),
+            Some(s) => (s.col_widths, s.row_heights, s.cells, s.merged_ranges, styles),
+            None => (BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), Vec::new(), styles),
         }
     } else {
-        (BTreeMap::new(), BTreeMap::new(), Vec::new(), StyleRegistry::default())
+        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), Vec::new(), StyleRegistry::default())
     };
 
     let range = wb
@@ -1354,8 +1388,10 @@ fn build_render_grid(
         end_col: c2,
         cells,
         col_widths,
+        row_heights,
         merged_ranges,
         show_formulas,
+        prefs,
     };
 
     Ok((grid, range_str, formulas_shown, errors_shown, overflow_risks_shown))
@@ -1565,7 +1601,14 @@ pub fn create_from_spec(spec: &CreateSpec, output: &Path) -> Result<CreateReport
     let raw_xlsx = wb
         .to_xlsx_bytes()
         .map_err(|e| anyhow::anyhow!("failed to serialize xlsx: {e}"))?;
-    let styled_xlsx = apply_create_styles(&raw_xlsx, &sheet_styles, &col_content_widths)?;
+    let styled_xlsx = apply_create_styles(
+        &raw_xlsx,
+        &sheet_styles,
+        &col_content_widths,
+        spec.theme.as_deref(),
+        spec.font_name.as_deref(),
+        spec.font_size,
+    )?;
     let recalc = recalculate_xlsx_bytes(&styled_xlsx,    workbook_recalc_options())
         .map_err(|e| anyhow::anyhow!("failed to evaluate newly created workbook: {e}"))?;
     atomic_write_bytes(output, &recalc.bytes)?;

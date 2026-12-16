@@ -7,10 +7,12 @@ use serde_json::{Value, json};
 
 use crate::engine::{
     CreateSpec, ScenarioSpec, audit_file, convert_file, create_from_spec, diff_files,
-    goalseek_file, inspect_file, patch_file_with_options, photo_png_bytes, read_range, recalc_file,
-    render_file, scenarios_file, set_max_formulas_limit, whatif_file,
+    goalseek_file, inspect_file, patch_file_with_options, photo_png_bytes_with_prefs, read_range,
+    recalc_file, render_file_with_prefs, scenarios_file, set_max_formulas_limit, whatif_file,
 };
+use crate::render::RenderPrefs;
 use crate::structural::{StructuralOp, apply_structural_op};
+use crate::trace::{TraceDirection, trace_cell};
 
 pub fn run_mcp_server() -> Result<()> {
     let stdin = io::stdin();
@@ -190,28 +192,34 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sheet_photo",
-            "description": "Take a crisp 2x PNG visual photo of a sheet or range for immediate AI vision inspection (zero LibreOffice). Returns BOTH an inline MCP image block you can see directly AND visual health stats (formulas, errors, ### overflow risks). Optionally also saves to an output file.",
+            "description": "Take a crisp 2x PNG visual photo of a sheet or range for immediate AI vision inspection (zero LibreOffice). Returns BOTH an inline MCP image block you can see directly AND visual health stats (formulas, errors, ### overflow risks). Supports theme, font, and font_size preferences.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
                     "range": { "type": "string", "description": "Optional sheet or range like 'Model!A1:F20'" },
                     "show_formulas": { "type": "boolean", "default": false },
-                    "output": { "type": "string", "description": "Optional .png path to also save on disk" }
+                    "output": { "type": "string", "description": "Optional .png path to also save on disk" },
+                    "theme": { "type": "string", "description": "Optional chrome theme: navy, slate, emerald, crimson, modern, light, dark" },
+                    "font": { "type": "string", "description": "Optional preferred font family (e.g. 'Aptos', 'Calibri', 'Helvetica Neue', 'Arial')" },
+                    "font_size": { "type": "number", "description": "Optional preferred base font size in px (default 11.5)" }
                 },
                 "required": ["path"]
             }
         },
         {
             "name": "sheet_render",
-            "description": "Render a sheet or range to a crisp 2x PNG, vector PDF, or SVG file on disk without LibreOffice, with Excel number formatting, formula indicators, error highlights, and ### overflow detection.",
+            "description": "Render a sheet or range to a crisp 2x PNG, vector PDF, or SVG file on disk without LibreOffice, with Excel number formatting, native themes, dynamic row heights, and font/size preferences.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
                     "range": { "type": "string" },
                     "output": { "type": "string", "description": "Output .png, .pdf, or .svg path" },
-                    "show_formulas": { "type": "boolean", "default": false }
+                    "show_formulas": { "type": "boolean", "default": false },
+                    "theme": { "type": "string" },
+                    "font": { "type": "string" },
+                    "font_size": { "type": "number" }
                 },
                 "required": ["path", "output"]
             }
@@ -311,6 +319,20 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["path", "sheet", "operation", "at"]
             }
+        },
+        {
+            "name": "sheet_trace",
+            "description": "Trace formula precedents (upstream inputs all the way to root hardcoded assumptions) and/or dependents (downstream impact) across all sheets of a workbook.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "cell": { "type": "string", "description": "Target cell e.g. 'Model!F5' or \"'DCF'!C24\"" },
+                    "direction": { "type": "string", "enum": ["precedents", "dependents", "both"], "default": "both" },
+                    "depth": { "type": "integer", "default": 6, "description": "Max traversal depth (1..12)" }
+                },
+                "required": ["path", "cell"]
+            }
         }
     ])
 }
@@ -321,6 +343,26 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| anyhow::anyhow!("missing required string argument '{key}'"))
 }
 
+fn extract_render_prefs(args: &Value) -> RenderPrefs {
+    RenderPrefs {
+        theme: args
+            .get("theme")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .or_else(|| std::env::var("SHEETFORGE_THEME").ok()),
+        font_family: args
+            .get("font")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .or_else(|| std::env::var("SHEETFORGE_FONT").ok()),
+        font_size: args.get("font_size").and_then(|v| v.as_f64()).or_else(|| {
+            std::env::var("SHEETFORGE_FONT_SIZE")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+        }),
+    }
+}
+
 fn dispatch_tool_content(name: &str, args: &Value) -> Result<Vec<Value>> {
     if name == "sheet_photo" {
         let p = Path::new(req_str(args, "path")?);
@@ -329,7 +371,9 @@ fn dispatch_tool_content(name: &str, args: &Value) -> Result<Vec<Value>> {
             .get("show_formulas")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let (png_bytes, mut report) = photo_png_bytes(p, range, show_formulas, None)?;
+        let prefs = extract_render_prefs(args);
+        let (png_bytes, mut report) =
+            photo_png_bytes_with_prefs(p, range, show_formulas, None, prefs)?;
         if let Some(out_str) = args.get("output").and_then(|v| v.as_str()) {
             std::fs::write(out_str, &png_bytes)?;
             report.output_path = out_str.to_string();
@@ -410,7 +454,15 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
                 .get("show_formulas")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            Ok(serde_json::to_value(render_file(p, range, out, show_formulas)?)?)
+            let prefs = extract_render_prefs(args);
+            Ok(serde_json::to_value(render_file_with_prefs(
+                p,
+                range,
+                out,
+                show_formulas,
+                None,
+                prefs,
+            )?)?)
         }
         "sheet_convert" => {
             let inp = Path::new(req_str(args, "input")?);
@@ -423,7 +475,28 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             let spec_val = args
                 .get("spec")
                 .ok_or_else(|| anyhow::anyhow!("missing required object argument 'spec'"))?;
-            let spec: CreateSpec = serde_json::from_value(spec_val.clone())?;
+            let mut spec: CreateSpec = serde_json::from_value(spec_val.clone())?;
+            if spec.theme.is_none() {
+                spec.theme = args
+                    .get("theme")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .or_else(|| std::env::var("SHEETFORGE_THEME").ok());
+            }
+            if spec.font_name.is_none() {
+                spec.font_name = args
+                    .get("font")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .or_else(|| std::env::var("SHEETFORGE_FONT").ok());
+            }
+            if spec.font_size.is_none() {
+                spec.font_size = args.get("font_size").and_then(|v| v.as_f64()).or_else(|| {
+                    std::env::var("SHEETFORGE_FONT_SIZE")
+                        .ok()
+                        .and_then(|v| v.parse::<f64>().ok())
+                });
+            }
             Ok(serde_json::to_value(create_from_spec(&spec, out)?)?)
         }
         "sheet_whatif" => {
@@ -483,6 +556,17 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             Ok(serde_json::to_value(apply_structural_op(
                 p, sheet, op, output, in_place,
             )?)?)
+        }
+        "sheet_trace" => {
+            let p = Path::new(req_str(args, "path")?);
+            let cell = req_str(args, "cell")?;
+            let dir_str = args
+                .get("direction")
+                .and_then(|v| v.as_str())
+                .unwrap_or("both");
+            let dir = TraceDirection::parse(dir_str)?;
+            let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(6) as usize;
+            Ok(serde_json::to_value(trace_cell(p, cell, dir, depth)?)?)
         }
         other => anyhow::bail!("unknown tool '{other}'"),
     }
