@@ -23,10 +23,14 @@ esac
 
 VERSION="${SHEETFORGE_VERSION:-latest}"
 if [ "$VERSION" = "latest" ]; then
-  URL="https://github.com/${REPO}/releases/latest/download/sheetforge-${TARGET}.tar.gz"
-else
-  URL="https://github.com/${REPO}/releases/download/${VERSION}/sheetforge-${TARGET}.tar.gz"
+  VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)"
+  if [ -z "$VERSION" ]; then
+    echo "Failed to resolve latest release tag from GitHub" >&2
+    exit 1
+  fi
 fi
+
+URL="https://github.com/${REPO}/releases/download/${VERSION}/sheetforge-${VERSION}-${TARGET}.tar.gz"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT

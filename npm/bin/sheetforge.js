@@ -46,7 +46,7 @@ async function ensureBinary() {
   fs.mkdirSync(cacheDir, { recursive: true });
   const target = targetTriple();
   const tgz = path.join(cacheDir, "sheetforge.tar.gz");
-  const url = `https://github.com/${REPO}/releases/download/${VERSION}/sheetforge-${target}.tar.gz`;
+  const url = `https://github.com/${REPO}/releases/download/${VERSION}/sheetforge-${VERSION}-${target}.tar.gz`;
   await download(url, tgz);
   const tar = spawnSync("tar", ["-xzf", tgz, "-C", cacheDir], { stdio: "inherit" });
   if (tar.status !== 0) process.exit(tar.status || 1);
