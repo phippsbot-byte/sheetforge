@@ -4,18 +4,22 @@ mod format;
 mod mcp;
 mod render;
 mod structural;
+mod style_writer;
 mod xml_patch;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+use crate::address::parse_a1_coords;
 use crate::engine::{
     CreateSpec, audit_file, convert_file, create_from_spec, diff_files, format_markdown_table,
     goalseek_file, inspect_file, load_edits_file, patch_file, read_range, recalc_file,
-    render_file, whatif_file,
+    render_file, render_file_with_highlights, whatif_file,
 };
+use crate::render::CellHighlight;
 use crate::structural::{StructuralOp, StructuralReport, apply_structural_op};
 
 #[derive(Parser)]
@@ -68,6 +72,12 @@ enum Commands {
         /// Compute full blast-radius diff without writing to disk
         #[arg(long)]
         dry_run: bool,
+        /// Take a highlighted visual verification photo (.png) of the patched workbook (green=edited, yellow=recalculated)
+        #[arg(long)]
+        photo: Option<PathBuf>,
+        /// Optional sheet or range for --photo (default: sheet with most changes)
+        #[arg(long)]
+        photo_range: Option<String>,
     },
 
     /// Losslessly insert rows and shift all coordinates + formulas across every sheet
@@ -147,7 +157,33 @@ enum Commands {
     Audit { file: PathBuf },
 
     /// Semantic cell-by-cell diff of values and formulas between two workbooks
-    Diff { file_a: PathBuf, file_b: PathBuf },
+    Diff {
+        file_a: PathBuf,
+        file_b: PathBuf,
+        /// Optional highlighted visual diff photo (.png) showing changed cells on file_b
+        #[arg(long)]
+        photo: Option<PathBuf>,
+        /// Optional sheet or range for --photo
+        #[arg(long)]
+        photo_range: Option<String>,
+    },
+
+    /// Take a crisp 2x PNG photo of a sheet/range for visual inspection (zero LibreOffice)
+    #[command(alias = "screenshot")]
+    Photo {
+        file: PathBuf,
+        /// Optional sheet or A1 range (e.g. Model!A1:F20). Defaults to first sheet's active range.
+        range: Option<String>,
+        /// Output PNG path (default: <stem>.photo.png, or directory when --all-sheets is set)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Capture one PNG photo per sheet in the workbook
+        #[arg(long)]
+        all_sheets: bool,
+        /// Display formulas instead of calculated values
+        #[arg(long)]
+        show_formulas: bool,
+    },
 
     /// Render a sheet or range to a crisp 2x PNG, vector PDF, or SVG with zero LibreOffice dependency
     Render {
@@ -206,6 +242,9 @@ enum Commands {
         #[arg(short, long)]
         output: PathBuf,
     },
+
+    /// Print a compact agent-friendly cheat sheet and MCP config snippet
+    AgentGuide,
 
     /// Start stdio MCP server for AI agents (Claude Code, Codex, Cursor, Hermes)
     Mcp,
@@ -326,14 +365,55 @@ fn main() -> Result<()> {
             output,
             in_place,
             dry_run,
+            photo,
+            photo_range,
         } => {
             if let Some(ref ef) = edits_file {
                 let mut from_file = load_edits_file(ef)?;
                 edits.append(&mut from_file);
             }
             let report = patch_file(&file, &edits, output.as_deref(), in_place, dry_run)?;
+            let mut photo_report = None;
+            if let Some(ref photo_path) = photo
+                && let Some(ref saved_out) = report.output_path
+            {
+                let mut highlights = BTreeMap::new();
+                let mut sheet_counts: BTreeMap<String, usize> = BTreeMap::new();
+                for d in &report.deltas {
+                    if let Ok((r, c)) = parse_a1_coords(&d.cell) {
+                        highlights.insert(
+                            (d.sheet.clone(), r, c),
+                            if d.is_input {
+                                CellHighlight::InputEdited
+                            } else {
+                                CellHighlight::RecalcChanged
+                            },
+                        );
+                        *sheet_counts.entry(d.sheet.clone()).or_insert(0) += 1;
+                    }
+                }
+                let auto_range = photo_range.clone().or_else(|| {
+                    sheet_counts
+                        .into_iter()
+                        .max_by_key(|(_, n)| *n)
+                        .map(|(s, _)| s)
+                });
+                let pr = render_file_with_highlights(
+                    std::path::Path::new(saved_out),
+                    auto_range.as_deref(),
+                    photo_path,
+                    false,
+                    Some(&highlights),
+                )?;
+                photo_report = Some(pr);
+            }
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                let payload = if let Some(pr) = photo_report {
+                    serde_json::json!({ "patch": report, "photo": pr })
+                } else {
+                    serde_json::to_value(&report)?
+                };
+                println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
                 let mode = if report.dry_run { "DRY RUN" } else { "SAVED" };
                 println!(
@@ -380,6 +460,17 @@ fn main() -> Result<()> {
                     for e in &report.new_errors {
                         println!("  ! {e}");
                     }
+                }
+                if let Some(pr) = photo_report {
+                    println!(
+                        "Photo: {} ({}) [formulas: {}, errors: {}, overflow: {}] in {:.1} ms",
+                        pr.output_path,
+                        pr.range,
+                        pr.formulas_shown,
+                        pr.errors_shown,
+                        pr.overflow_risks_shown,
+                        pr.elapsed_ms
+                    );
                 }
             }
         }
@@ -503,10 +594,52 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Diff { file_a, file_b } => {
+        Commands::Diff {
+            file_a,
+            file_b,
+            photo,
+            photo_range,
+        } => {
             let report = diff_files(&file_a, &file_b)?;
+            let mut photo_report = None;
+            if let Some(ref photo_path) = photo {
+                let mut highlights = BTreeMap::new();
+                let mut sheet_counts: BTreeMap<String, usize> = BTreeMap::new();
+                for d in &report.differences {
+                    if let Ok((r, c)) = parse_a1_coords(&d.cell) {
+                        highlights.insert(
+                            (d.sheet.clone(), r, c),
+                            if d.formula_b.is_some() {
+                                CellHighlight::RecalcChanged
+                            } else {
+                                CellHighlight::InputEdited
+                            },
+                        );
+                        *sheet_counts.entry(d.sheet.clone()).or_insert(0) += 1;
+                    }
+                }
+                let auto_range = photo_range.clone().or_else(|| {
+                    sheet_counts
+                        .into_iter()
+                        .max_by_key(|(_, n)| *n)
+                        .map(|(s, _)| s)
+                });
+                let pr = render_file_with_highlights(
+                    &file_b,
+                    auto_range.as_deref(),
+                    photo_path,
+                    false,
+                    Some(&highlights),
+                )?;
+                photo_report = Some(pr);
+            }
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                let payload = if let Some(pr) = photo_report {
+                    serde_json::json!({ "diff": report, "photo": pr })
+                } else {
+                    serde_json::to_value(&report)?
+                };
+                println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
                 println!(
                     "Diff {} vs {} — {} difference(s) in {:.1} ms",
@@ -516,6 +649,87 @@ fn main() -> Result<()> {
                     println!(
                         "  {}!{}: '{}' -> '{}' (formulas: {:?} -> {:?})",
                         d.sheet, d.cell, d.value_a, d.value_b, d.formula_a, d.formula_b
+                    );
+                }
+                if let Some(pr) = photo_report {
+                    println!(
+                        "Diff photo: {} ({}) [formulas: {}, errors: {}, overflow: {}] in {:.1} ms",
+                        pr.output_path,
+                        pr.range,
+                        pr.formulas_shown,
+                        pr.errors_shown,
+                        pr.overflow_risks_shown,
+                        pr.elapsed_ms
+                    );
+                }
+            }
+        }
+        Commands::Photo {
+            file,
+            range,
+            output,
+            all_sheets,
+            show_formulas,
+        } => {
+            if all_sheets {
+                let info = inspect_file(&file)?;
+                let out_dir = output.unwrap_or_else(|| {
+                    file.parent()
+                        .map(|p| p.to_path_buf())
+                        .unwrap_or_else(|| PathBuf::from("."))
+                });
+                std::fs::create_dir_all(&out_dir)?;
+                let stem = file
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("workbook");
+                let mut reports = Vec::new();
+                for s in &info.sheets {
+                    let safe_name: String = s
+                        .name
+                        .chars()
+                        .map(|ch| if ch.is_alphanumeric() || ch == '-' || ch == '_' { ch } else { '_' })
+                        .collect();
+                    let dest = out_dir.join(format!("{stem}.{safe_name}.png"));
+                    let r = render_file(&file, Some(&s.name), &dest, show_formulas)?;
+                    reports.push(r);
+                }
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&reports)?);
+                } else {
+                    for r in &reports {
+                        println!(
+                            "Photo {} -> {} [formulas: {}, errors: {}, overflow: {}] in {:.1} ms",
+                            r.range,
+                            r.output_path,
+                            r.formulas_shown,
+                            r.errors_shown,
+                            r.overflow_risks_shown,
+                            r.elapsed_ms
+                        );
+                    }
+                }
+            } else {
+                let dest = output.unwrap_or_else(|| {
+                    let stem = file
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("workbook");
+                    let parent = file.parent().unwrap_or_else(|| std::path::Path::new("."));
+                    parent.join(format!("{stem}.photo.png"))
+                });
+                let report = render_file(&file, range.as_deref(), &dest, show_formulas)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "Photo {} -> {} [formulas: {}, errors: {}, overflow: {}] in {:.1} ms",
+                        report.range,
+                        report.output_path,
+                        report.formulas_shown,
+                        report.errors_shown,
+                        report.overflow_risks_shown,
+                        report.elapsed_ms
                     );
                 }
             }
@@ -531,8 +745,14 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!(
-                    "Rendered {} -> {} ({}) in {:.1} ms",
-                    report.range, report.output_path, report.format, report.elapsed_ms
+                    "Rendered {} -> {} ({}) [formulas: {}, errors: {}, overflow: {}] in {:.1} ms",
+                    report.range,
+                    report.output_path,
+                    report.format,
+                    report.formulas_shown,
+                    report.errors_shown,
+                    report.overflow_risks_shown,
+                    report.elapsed_ms
                 );
             }
         }
@@ -622,12 +842,57 @@ fn main() -> Result<()> {
                 );
             }
         }
+        Commands::AgentGuide => {
+            print_agent_guide();
+        }
         Commands::Mcp => {
             mcp::run_mcp_server()?;
         }
     }
 
     Ok(())
+}
+
+fn print_agent_guide() {
+    println!(
+        r#"# sheetforge — Agent Quick Guide (Zero LibreOffice, Lossless OOXML)
+
+## Standard Agent Loop (4 commands)
+1. Inspect structure & sheets:
+   sheetforge inspect model.xlsx
+2. Read values + formulas:
+   sheetforge read model.xlsx Model!A1:F20 --formulas
+3. Edit losslessly + recalculate + take highlighted verification photo:
+   sheetforge patch model.xlsx --set Assumptions!B2=1800000 -o v2.xlsx --photo check.png
+   (Green cells = edited inputs, Yellow cells = recalculated dependents, Red = errors)
+4. Audit for #REF!/#DIV/0!, stale caches, hardcoded overrides, ### overflows:
+   sheetforge audit v2.xlsx
+
+## Visual Checking ("Photo" tool)
+- Single sheet/range PNG:   sheetforge photo model.xlsx Model!A1:F20 -o preview.png
+- Every sheet at once:      sheetforge photo model.xlsx --all-sheets -o ./photos/
+- Formula overlay photo:    sheetforge photo model.xlsx Model!A1:F20 --show-formulas -o formulas.png
+- Highlighted diff photo:   sheetforge diff v1.xlsx v2.xlsx --photo diff.png
+- Over MCP (vision agents): call `sheet_photo` -> returns inline base64 PNG image directly!
+
+## Financial Analysis & Structural Edits
+- Sensitivity table:        sheetforge whatif model.xlsx --input Assumptions!B2=1000,1500,2000 --output Model!F5
+- Goal seek:                sheetforge goalseek model.xlsx --target Model!F5=0 --vary Assumptions!B2 --apply solved.xlsx
+- Insert/delete rows/cols:  sheetforge insert-rows model.xlsx --sheet Model --at 5 --count 1 -o out.xlsx
+- Create styled .xlsx:      sheetforge create spec.json -o out.xlsx  (supports header_row, freeze_header, auto_width, formats)
+- Global machine JSON:      add `--json` to any command.
+
+## MCP Server Config (Claude Code / Codex / Cursor / Hermes)
+{{
+  "mcpServers": {{
+    "sheetforge": {{
+      "command": "sheetforge",
+      "args": ["mcp"]
+    }}
+  }}
+}}
+"#
+    );
 }
 
 fn parse_col_arg(s: &str) -> Result<u32> {

@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::address::{format_a1, parse_cell_ref, parse_range_ref};
 use crate::format::StyleRegistry;
-use crate::render::{RenderCell, RenderGrid, write_render_output};
+use crate::render::{
+    CellHighlight, RenderCell, RenderGrid, render_grid_to_png_bytes, write_render_output,
+};
+use crate::style_writer::{SheetStyleSpec, apply_create_styles};
 use crate::xml_patch::{
     PackageInventory, PreservationReceipt, compare_zip_parts, inject_formula_edits_lossless,
     inspect_zip_package, parse_all_sheets_xml_meta, sha256_hex,
@@ -133,6 +136,9 @@ pub struct RenderReport {
     pub output_path: String,
     pub format: String,
     pub range: String,
+    pub formulas_shown: usize,
+    pub errors_shown: usize,
+    pub overflow_risks_shown: usize,
     pub elapsed_ms: f64,
 }
 
@@ -153,6 +159,8 @@ pub struct CreateSheetSpec {
     pub rows: Vec<Vec<serde_json::Value>>,
     #[serde(default)]
     pub cells: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub style: Option<SheetStyleSpec>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -487,15 +495,36 @@ pub fn read_range(
     })
 }
 
+fn normalize_cached_str(raw: &str) -> String {
+    if let Ok(n) = raw.trim().parse::<f64>() {
+        if n.fract() == 0.0 && n.abs() < 1e15 {
+            format!("{:.0}", n)
+        } else {
+            format!("{n}")
+        }
+    } else {
+        raw.to_string()
+    }
+}
+
 fn snapshot_sparse_cells(
     wb: &Workbook,
     coords: &BTreeSet<(String, u32, u32)>,
+    xml_fallback: Option<&BTreeMap<String, crate::xml_patch::SheetXmlInfo>>,
 ) -> BTreeMap<(String, u32, u32), (String, Option<String>)> {
     let mut map = BTreeMap::new();
     for (sheet, r, c) in coords {
         let v = wb.get_value(sheet, *r, *c);
         let f = wb.get_formula(sheet, *r, *c);
-        let val_str = v.as_ref().map(format_literal).unwrap_or_default();
+        let mut val_str = v.as_ref().map(format_literal).unwrap_or_default();
+        if val_str.is_empty()
+            && let Some(meta_map) = xml_fallback
+            && let Some(sm) = meta_map.get(sheet)
+            && let Some(cm) = sm.cells.get(&(*r, *c))
+            && let Some(ref cached) = cm.cached_value
+        {
+            val_str = normalize_cached_str(cached);
+        }
         if !val_str.is_empty() || f.is_some() {
             map.insert((sheet.clone(), *r, *c), (val_str, f));
         }
@@ -596,8 +625,8 @@ pub fn patch_file(
         }
     }
 
-    // Snapshot baseline values BEFORE applying edits (using loaded cached values — avoids double full recalc!)
-    let before_snap = snapshot_sparse_cells(&wb, &tracked_coords);
+    // Snapshot baseline values BEFORE applying edits (using loaded cached values + XML fallback — avoids double full recalc!)
+    let before_snap = snapshot_sparse_cells(&wb, &tracked_coords, Some(&xml_meta));
 
     let (after_snap, recalc_res) = if formula_edits.is_empty() {
         // FAST PATH: single workbook instance, zero second ZIP parse or Arrow reload!
@@ -608,7 +637,7 @@ pub fn patch_file(
         let res = wb
             .to_preserved_xlsx_bytes()
             .map_err(|e| anyhow::anyhow!("failed to serialize preserved XLSX: {e}"))?;
-        let snap = snapshot_sparse_cells(&wb, &tracked_coords);
+        let snap = snapshot_sparse_cells(&wb, &tracked_coords, None);
         (snap, res)
     } else {
         // FORMULA PATH: surgical XML formula injection + single recalc pass
@@ -619,7 +648,7 @@ pub fn patch_file(
         if !value_edits.is_empty() {
             after_wb
                 .apply_preserving_edits(&value_edits)
-                .map_err(|e| anyhow::anyhow!("failed to apply cell edits: {e}"))?;
+                .map_err(|e| anyhow::anyhow!("failed to apply value edits: {e}"))?;
         }
         after_wb
             .evaluate_all()
@@ -627,7 +656,7 @@ pub fn patch_file(
         let res = after_wb
             .to_preserved_xlsx_bytes()
             .map_err(|e| anyhow::anyhow!("failed to serialize preserved XLSX: {e}"))?;
-        let snap = snapshot_sparse_cells(&after_wb, &tracked_coords);
+        let snap = snapshot_sparse_cells(&after_wb, &tracked_coords, None);
         (snap, res)
     };
 
@@ -971,7 +1000,61 @@ pub fn render_file(
     out_path: &Path,
     show_formulas: bool,
 ) -> Result<RenderReport> {
+    render_file_with_highlights(path, range_spec, out_path, show_formulas, None)
+}
+
+pub fn render_file_with_highlights(
+    path: &Path,
+    range_spec: Option<&str>,
+    out_path: &Path,
+    show_formulas: bool,
+    highlights: Option<&BTreeMap<(String, u32, u32), CellHighlight>>,
+) -> Result<RenderReport> {
     let t0 = Instant::now();
+    let (grid, range_str, formulas_shown, errors_shown, overflow_risks_shown) =
+        build_render_grid(path, range_spec, show_formulas, highlights)?;
+    let fmt = write_render_output(&grid, out_path)?;
+    Ok(RenderReport {
+        input_path: path.display().to_string(),
+        output_path: out_path.display().to_string(),
+        format: fmt,
+        range: range_str,
+        formulas_shown,
+        errors_shown,
+        overflow_risks_shown,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+pub fn photo_png_bytes(
+    path: &Path,
+    range_spec: Option<&str>,
+    show_formulas: bool,
+    highlights: Option<&BTreeMap<(String, u32, u32), CellHighlight>>,
+) -> Result<(Vec<u8>, RenderReport)> {
+    let t0 = Instant::now();
+    let (grid, range_str, formulas_shown, errors_shown, overflow_risks_shown) =
+        build_render_grid(path, range_spec, show_formulas, highlights)?;
+    let bytes = render_grid_to_png_bytes(&grid)?;
+    let report = RenderReport {
+        input_path: path.display().to_string(),
+        output_path: "<inline-png>".to_string(),
+        format: "png".to_string(),
+        range: range_str,
+        formulas_shown,
+        errors_shown,
+        overflow_risks_shown,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    };
+    Ok((bytes, report))
+}
+
+fn build_render_grid(
+    path: &Path,
+    range_spec: Option<&str>,
+    show_formulas: bool,
+    highlights: Option<&BTreeMap<(String, u32, u32), CellHighlight>>,
+) -> Result<(RenderGrid, String, usize, usize, usize)> {
     let mut wb = open_workbook_auto(path)
         .with_context(|| format!("failed to open '{}'", path.display()))?;
     let sheet_names = wb.sheet_names().to_vec();
@@ -1025,6 +1108,10 @@ pub fn render_file(
     };
 
     let mut cells = BTreeMap::new();
+    let mut formulas_shown = 0usize;
+    let mut errors_shown = 0usize;
+    let mut overflow_risks_shown = 0usize;
+
     for r in r1..=r2 {
         for c in c1..=c2 {
             let raw = range.get_value((r - 1, c - 1));
@@ -1049,7 +1136,19 @@ pub fn render_file(
                     .map(|cw| display.len() as f64 > *cw + 0.5)
                     .unwrap_or(false);
 
-            if !display.is_empty() || formula.is_some() {
+            let highlight = highlights.and_then(|hmap| hmap.get(&(sheet_name.clone(), r, c)).copied());
+
+            if formula.is_some() {
+                formulas_shown += 1;
+            }
+            if is_error {
+                errors_shown += 1;
+            }
+            if overflow_risk {
+                overflow_risks_shown += 1;
+            }
+
+            if !display.is_empty() || formula.is_some() || highlight.is_some() {
                 cells.insert(
                     (r, c),
                     RenderCell {
@@ -1058,6 +1157,7 @@ pub fn render_file(
                         is_number,
                         is_error,
                         overflow_risk,
+                        highlight,
                     },
                 );
             }
@@ -1069,10 +1169,11 @@ pub fn render_file(
         .and_then(|s| s.to_str())
         .unwrap_or("workbook")
         .to_string();
+    let range_str = format!("{}!{}:{}", sheet_name, format_a1(r1, c1), format_a1(r2, c2));
 
     let grid = RenderGrid {
         title,
-        sheet: sheet_name.clone(),
+        sheet: sheet_name,
         start_row: r1,
         start_col: c1,
         end_row: r2,
@@ -1082,14 +1183,7 @@ pub fn render_file(
         show_formulas,
     };
 
-    let fmt = write_render_output(&grid, out_path)?;
-    Ok(RenderReport {
-        input_path: path.display().to_string(),
-        output_path: out_path.display().to_string(),
-        format: fmt,
-        range: format!("{}!{}:{}", sheet_name, format_a1(r1, c1), format_a1(r2, c2)),
-        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-    })
+    Ok((grid, range_str, formulas_shown, errors_shown, overflow_risks_shown))
 }
 
 pub fn convert_file(
@@ -1250,6 +1344,8 @@ pub fn create_from_spec(spec: &CreateSpec, output: &Path) -> Result<CreateReport
     let t0 = Instant::now();
     let mut wb = Workbook::new();
     let wants_sheet1 = spec.sheets.iter().any(|s| s.name == "Sheet1");
+    let mut sheet_styles: BTreeMap<String, SheetStyleSpec> = BTreeMap::new();
+    let mut col_content_widths: BTreeMap<String, BTreeMap<u32, usize>> = BTreeMap::new();
 
     for sheet in &spec.sheets {
         if !wb.has_sheet(&sheet.name) {
@@ -1257,14 +1353,33 @@ pub fn create_from_spec(spec: &CreateSpec, output: &Path) -> Result<CreateReport
                 .map_err(|e| anyhow::anyhow!("add_sheet '{}': {e}", sheet.name))?;
         }
 
+        let wmap = col_content_widths.entry(sheet.name.clone()).or_default();
         for (r_idx, row) in sheet.rows.iter().enumerate() {
             for (c_idx, val) in row.iter().enumerate() {
-                write_json_cell(&mut wb, &sheet.name, r_idx as u32 + 1, c_idx as u32 + 1, val)?;
+                let c = c_idx as u32 + 1;
+                let est_len = match val {
+                    serde_json::Value::String(s) if !s.starts_with('=') => s.chars().count(),
+                    serde_json::Value::Number(_) => 14,
+                    _ => 12,
+                };
+                let entry = wmap.entry(c).or_insert(10);
+                *entry = (*entry).max(est_len);
+                write_json_cell(&mut wb, &sheet.name, r_idx as u32 + 1, c, val)?;
             }
         }
         for (a1, val) in &sheet.cells {
             let cref = parse_cell_ref(a1)?;
+            let est_len = match val {
+                serde_json::Value::String(s) if !s.starts_with('=') => s.chars().count(),
+                _ => 14,
+            };
+            let entry = wmap.entry(cref.col).or_insert(10);
+            *entry = (*entry).max(est_len);
             write_json_cell(&mut wb, &sheet.name, cref.row, cref.col, val)?;
+        }
+
+        if let Some(style) = &sheet.style {
+            sheet_styles.insert(sheet.name.clone(), style.clone());
         }
     }
 
@@ -1275,7 +1390,8 @@ pub fn create_from_spec(spec: &CreateSpec, output: &Path) -> Result<CreateReport
     let raw_xlsx = wb
         .to_xlsx_bytes()
         .map_err(|e| anyhow::anyhow!("failed to serialize xlsx: {e}"))?;
-    let recalc = recalculate_xlsx_bytes(&raw_xlsx, XlsxRecalculateOptions::workbook())
+    let styled_xlsx = apply_create_styles(&raw_xlsx, &sheet_styles, &col_content_widths)?;
+    let recalc = recalculate_xlsx_bytes(&styled_xlsx, XlsxRecalculateOptions::workbook())
         .map_err(|e| anyhow::anyhow!("failed to evaluate newly created workbook: {e}"))?;
     atomic_write_bytes(output, &recalc.bytes)?;
 

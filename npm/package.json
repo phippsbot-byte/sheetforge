@@ -1,0 +1,28 @@
+{
+  "name": "sheetforge",
+  "version": "0.4.0",
+  "description": "Lossless, zero-LibreOffice spreadsheet engine, CLI, and MCP server for AI agents",
+  "license": "MIT OR Apache-2.0",
+  "bin": {
+    "sheetforge": "bin/sheetforge.js"
+  },
+  "files": [
+    "bin/"
+  ],
+  "keywords": [
+    "excel",
+    "xlsx",
+    "spreadsheet",
+    "mcp",
+    "ai-agents",
+    "financial-modeling",
+    "rust"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/phippsbot-byte/sheetforge.git"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

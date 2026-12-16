@@ -482,6 +482,18 @@ pub fn apply_structural_op(
                 continue;
             }
 
+            if name.starts_with("xl/charts/") && name.ends_with(".xml") {
+                let mut xml = String::new();
+                file.read_to_string(&mut xml)?;
+                let (new_xml, chart_refs_changed) = rewrite_chart_xml_formulas(&xml, sheet, op);
+                formulas_rewritten += chart_refs_changed;
+                let opts = SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                writer.start_file(&name, opts)?;
+                writer.write_all(new_xml.as_bytes())?;
+                continue;
+            }
+
             if let Some(cur_sheet) = path_to_sheet.get(&name) {
                 let mut xml = String::new();
                 file.read_to_string(&mut xml)?;
@@ -567,6 +579,50 @@ pub fn apply_structural_op(
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         preservation,
     })
+}
+
+fn rewrite_chart_xml_formulas(
+    xml: &str,
+    target_sheet: &str,
+    op: StructuralOp,
+) -> (String, usize) {
+    let (step1, c1) = rewrite_chart_tag(xml, "<c:f>", "</c:f>", target_sheet, op);
+    let (step2, c2) = rewrite_chart_tag(&step1, "<f>", "</f>", target_sheet, op);
+    (step2, c1 + c2)
+}
+
+fn rewrite_chart_tag(
+    xml: &str,
+    open_tag: &str,
+    close_tag: &str,
+    target_sheet: &str,
+    op: StructuralOp,
+) -> (String, usize) {
+    let mut out = String::with_capacity(xml.len() + 64);
+    let mut cursor = 0usize;
+    let mut count = 0usize;
+
+    while let Some(rel) = xml[cursor..].find(open_tag) {
+        let start = cursor + rel;
+        let body_start = start + open_tag.len();
+        let Some(close_rel) = xml[body_start..].find(close_tag) else {
+            break;
+        };
+        let body_end = body_start + close_rel;
+        let raw_body = &xml[body_start..body_end];
+        let (rewritten, changed) = rewrite_formula_refs(raw_body, "", target_sheet, op);
+        out.push_str(&xml[cursor..body_start]);
+        if changed {
+            count += 1;
+            out.push_str(&rewritten);
+        } else {
+            out.push_str(raw_body);
+        }
+        out.push_str(close_tag);
+        cursor = body_end + close_tag.len();
+    }
+    out.push_str(&xml[cursor..]);
+    (out, count)
 }
 
 fn rewrite_all_formulas_in_sheet_xml(

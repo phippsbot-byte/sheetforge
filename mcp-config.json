@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "sheetforge": {
+      "command": "sheetforge",
+      "args": ["mcp"]
+    }
+  }
+}

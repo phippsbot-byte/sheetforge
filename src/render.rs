@@ -5,6 +5,12 @@ use anyhow::{Context, Result, bail};
 
 use crate::address::{col_to_letters, format_a1};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellHighlight {
+    InputEdited,
+    RecalcChanged,
+}
+
 #[derive(Debug, Clone)]
 pub struct RenderCell {
     pub display: String,
@@ -12,6 +18,7 @@ pub struct RenderCell {
     pub is_number: bool,
     pub is_error: bool,
     pub overflow_risk: bool,
+    pub highlight: Option<CellHighlight>,
 }
 
 #[derive(Debug, Clone)]
@@ -186,6 +193,8 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
 
             let bg = match cell {
                 Some(cell) if cell.is_error => "#fee2e2",
+                Some(cell) if cell.highlight == Some(CellHighlight::InputEdited) => "#dcfce7",
+                Some(cell) if cell.highlight == Some(CellHighlight::RecalcChanged) => "#fef9c3",
                 Some(cell) if cell.overflow_risk => "#fef3c7",
                 _ if is_header_row => "#eff6ff",
                 _ if idx % 2 == 1 => "#f8fafc",
@@ -260,7 +269,7 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
     // Legend footer
     let fy = origin_y + grid_h + 15.0;
     svg.push_str(&format!(
-        r##"<text x="{origin_x:.1}" y="{fy:.1}" class="font" font-size="10" fill="#64748b">Blue corner = live formula  ·  Red cell = Excel error  ·  Amber / ### = column-width overflow risk</text>
+        r##"<text x="{origin_x:.1}" y="{fy:.1}" class="font" font-size="10" fill="#64748b">Blue corner = formula  ·  Green = edited input  ·  Yellow = recalculated  ·  Red = error  ·  ### = overflow</text>
 </svg>
 "##
     ));
@@ -300,8 +309,28 @@ fn load_fast_usvg_options() -> resvg::usvg::Options<'static> {
     opt
 }
 
-pub fn write_render_output(grid: &RenderGrid, out_path: &Path) -> Result<String> {
+pub fn render_grid_to_png_bytes(grid: &RenderGrid) -> Result<Vec<u8>> {
     let svg = render_grid_to_svg(grid);
+    let opt = load_fast_usvg_options();
+    let tree = resvg::usvg::Tree::from_str(&svg, &opt)
+        .context("failed to parse generated SVG for PNG rasterization")?;
+    let scale = 2.0_f32;
+    let size = tree.size();
+    let width = (size.width() * scale).ceil() as u32;
+    let height = (size.height() * scale).ceil() as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
+        .ok_or_else(|| anyhow::anyhow!("failed to allocate PNG pixel buffer ({width}x{height})"))?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    pixmap
+        .encode_png()
+        .context("failed to encode PNG bytes")
+}
+
+pub fn write_render_output(grid: &RenderGrid, out_path: &Path) -> Result<String> {
     let ext = out_path
         .extension()
         .and_then(|e| e.to_str())
@@ -310,31 +339,19 @@ pub fn write_render_output(grid: &RenderGrid, out_path: &Path) -> Result<String>
 
     match ext.as_str() {
         "svg" => {
+            let svg = render_grid_to_svg(grid);
             std::fs::write(out_path, svg.as_bytes())
                 .with_context(|| format!("failed to write SVG to {}", out_path.display()))?;
             Ok("svg".to_string())
         }
         "png" => {
-            let opt = load_fast_usvg_options();
-            let tree = resvg::usvg::Tree::from_str(&svg, &opt)
-                .context("failed to parse generated SVG for PNG rasterization")?;
-            let scale = 2.0_f32; // crisp 2x Retina PNG
-            let size = tree.size();
-            let width = (size.width() * scale).ceil() as u32;
-            let height = (size.height() * scale).ceil() as u32;
-            let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
-                .ok_or_else(|| anyhow::anyhow!("failed to allocate PNG pixel buffer ({width}x{height})"))?;
-            resvg::render(
-                &tree,
-                resvg::tiny_skia::Transform::from_scale(scale, scale),
-                &mut pixmap.as_mut(),
-            );
-            pixmap
-                .save_png(out_path)
+            let bytes = render_grid_to_png_bytes(grid)?;
+            std::fs::write(out_path, &bytes)
                 .with_context(|| format!("failed to write PNG to {}", out_path.display()))?;
             Ok("png".to_string())
         }
         "pdf" => {
+            let svg = render_grid_to_svg(grid);
             let opt = load_fast_usvg_options();
             let tree = resvg::usvg::Tree::from_str(&svg, &opt)
                 .context("failed to parse generated SVG for PDF export")?;

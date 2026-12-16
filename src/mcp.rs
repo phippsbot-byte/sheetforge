@@ -2,11 +2,12 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 use anyhow::Result;
+use base64::Engine as _;
 use serde_json::{Value, json};
 
 use crate::engine::{
     CreateSpec, audit_file, convert_file, create_from_spec, diff_files, goalseek_file,
-    inspect_file, patch_file, read_range, recalc_file, render_file, whatif_file,
+    inspect_file, patch_file, photo_png_bytes, read_range, recalc_file, render_file, whatif_file,
 };
 use crate::structural::{StructuralOp, apply_structural_op};
 
@@ -70,16 +71,11 @@ pub fn run_mcp_server() -> Result<()> {
             "tools/call" => {
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                match dispatch_tool(name, &args) {
-                    Ok(payload) => json!({
+                match dispatch_tool_content(name, &args) {
+                    Ok(content_blocks) => json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "result": {
-                            "content": [{
-                                "type": "text",
-                                "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
-                            }]
-                        }
+                        "result": { "content": content_blocks }
                     }),
                     Err(e) => json!({
                         "jsonrpc": "2.0",
@@ -190,14 +186,28 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "sheet_photo",
+            "description": "Take a crisp 2x PNG visual photo of a sheet or range for immediate AI vision inspection (zero LibreOffice). Returns BOTH an inline MCP image block you can see directly AND visual health stats (formulas, errors, ### overflow risks). Optionally also saves to an output file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "range": { "type": "string", "description": "Optional sheet or range like 'Model!A1:F20'" },
+                    "show_formulas": { "type": "boolean", "default": false },
+                    "output": { "type": "string", "description": "Optional .png path to also save on disk" }
+                },
+                "required": ["path"]
+            }
+        },
+        {
             "name": "sheet_render",
-            "description": "Render a sheet or range directly to a crisp 2x PNG or SVG without LibreOffice, with formula indicators, error highlights, and ### overflow detection.",
+            "description": "Render a sheet or range to a crisp 2x PNG, vector PDF, or SVG file on disk without LibreOffice, with Excel number formatting, formula indicators, error highlights, and ### overflow detection.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
                     "range": { "type": "string" },
-                    "output": { "type": "string", "description": "Output .png or .svg path" },
+                    "output": { "type": "string", "description": "Output .png, .pdf, or .svg path" },
                     "show_formulas": { "type": "boolean", "default": false }
                 },
                 "required": ["path", "output"]
@@ -281,6 +291,40 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     args.get(key)
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("missing required string argument '{key}'"))
+}
+
+fn dispatch_tool_content(name: &str, args: &Value) -> Result<Vec<Value>> {
+    if name == "sheet_photo" {
+        let p = Path::new(req_str(args, "path")?);
+        let range = args.get("range").and_then(|v| v.as_str());
+        let show_formulas = args
+            .get("show_formulas")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let (png_bytes, mut report) = photo_png_bytes(p, range, show_formulas, None)?;
+        if let Some(out_str) = args.get("output").and_then(|v| v.as_str()) {
+            std::fs::write(out_str, &png_bytes)?;
+            report.output_path = out_str.to_string();
+        }
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        return Ok(vec![
+            json!({
+                "type": "image",
+                "data": b64,
+                "mimeType": "image/png"
+            }),
+            json!({
+                "type": "text",
+                "text": serde_json::to_string_pretty(&report)?
+            }),
+        ]);
+    }
+
+    let payload = dispatch_tool(name, args)?;
+    Ok(vec![json!({
+        "type": "text",
+        "text": serde_json::to_string_pretty(&payload)?
+    })])
 }
 
 fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
