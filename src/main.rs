@@ -15,9 +15,10 @@ use clap::{Parser, Subcommand};
 
 use crate::address::parse_a1_coords;
 use crate::engine::{
-    CreateSpec, audit_file, convert_file, create_from_spec, diff_files, format_markdown_table,
-    goalseek_file, inspect_file, load_edits_file, patch_file, read_range, recalc_file,
-    render_file, render_file_with_highlights, whatif_file,
+    CreateSpec, ScenarioSpec, audit_file, convert_file, create_from_spec, diff_files,
+    format_markdown_table, goalseek_file, inspect_file, load_edits_file, patch_file_with_options,
+    read_range, recalc_file, render_file, render_file_with_highlights, scenarios_file,
+    set_max_formulas_limit, whatif_file,
 };
 use crate::render::CellHighlight;
 use crate::structural::{StructuralOp, StructuralReport, apply_structural_op};
@@ -32,6 +33,10 @@ struct Cli {
     /// Emit machine-readable JSON output
     #[arg(long, global = true)]
     json: bool,
+
+    /// Override maximum formula cell limit (default 2,000,000; or env SHEETFORGE_MAX_FORMULAS)
+    #[arg(long, global = true)]
+    max_formulas: Option<usize>,
 
     #[command(subcommand)]
     command: Commands,
@@ -72,6 +77,9 @@ enum Commands {
         /// Compute full blast-radius diff without writing to disk
         #[arg(long)]
         dry_run: bool,
+        /// Surgical OOXML patch-only mode without running the calculation engine (sets fullCalcOnLoad=1 for Excel)
+        #[arg(long)]
+        no_recalc: bool,
         /// Take a highlighted visual verification photo (.png) of the patched workbook (green=edited, yellow=recalculated)
         #[arg(long)]
         photo: Option<PathBuf>,
@@ -227,6 +235,14 @@ enum Commands {
         apply: Option<PathBuf>,
     },
 
+    /// Run batch named scenarios with arbitrary multi-cell/multi-sheet inputs and multiple outputs
+    Scenarios {
+        file: PathBuf,
+        /// JSON spec file with {"outputs": [...], "output_labels": {...}, "scenarios": [{"name": "...", "inputs": {...}}]}
+        #[arg(long)]
+        spec: PathBuf,
+    },
+
     /// Convert .xls/.xlsb/.ods/.xlsx to .xlsx (recalculated), .csv, .json, or .md
     Convert {
         input: PathBuf,
@@ -252,6 +268,9 @@ enum Commands {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(limit) = cli.max_formulas {
+        set_max_formulas_limit(limit);
+    }
 
     match cli.command {
         Commands::Inspect { file } => {
@@ -365,6 +384,7 @@ fn main() -> Result<()> {
             output,
             in_place,
             dry_run,
+            no_recalc,
             photo,
             photo_range,
         } => {
@@ -372,7 +392,14 @@ fn main() -> Result<()> {
                 let mut from_file = load_edits_file(ef)?;
                 edits.append(&mut from_file);
             }
-            let report = patch_file(&file, &edits, output.as_deref(), in_place, dry_run)?;
+            let report = patch_file_with_options(
+                &file,
+                &edits,
+                output.as_deref(),
+                in_place,
+                dry_run,
+                no_recalc,
+            )?;
             let mut photo_report = None;
             if let Some(ref photo_path) = photo
                 && let Some(ref saved_out) = report.output_path
@@ -415,7 +442,12 @@ fn main() -> Result<()> {
                 };
                 println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
-                let mode = if report.dry_run { "DRY RUN" } else { "SAVED" };
+                let mode = match (report.dry_run, report.recalculated) {
+                    (true, true) => "DRY RUN",
+                    (true, false) => "DRY RUN (NO-RECALC)",
+                    (false, true) => "SAVED",
+                    (false, false) => "SAVED (PATCH-ONLY / fullCalcOnLoad=1)",
+                };
                 println!(
                     "[{mode}] {} edit(s) ({} value, {} formula) -> {} cell(s) changed | {} formula caches updated in {:.1} ms",
                     report.edits_applied,
@@ -804,6 +836,23 @@ fn main() -> Result<()> {
                 if let Some(ref out) = report.applied_output_path {
                     println!("Saved solved workbook losslessly to: {out}");
                 }
+            }
+        }
+        Commands::Scenarios { file, spec } => {
+            let raw = std::fs::read_to_string(&spec)?;
+            let parsed: ScenarioSpec = serde_json::from_str(&raw)?;
+            let report = scenarios_file(&file, &parsed)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Scenarios ({}) — {} scenario(s) x {} output(s) evaluated in {:.1} ms\n",
+                    report.path,
+                    report.scenarios_evaluated,
+                    report.outputs.len(),
+                    report.elapsed_ms
+                );
+                print!("{}", format_markdown_table(&report.table));
             }
         }
         Commands::Convert {

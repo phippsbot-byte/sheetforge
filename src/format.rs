@@ -6,11 +6,52 @@ use quick_xml::events::Event;
 use zip::ZipArchive;
 
 #[derive(Debug, Clone, Default)]
+pub struct FontStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BorderStyle {
+    pub top: Option<String>,
+    pub bottom: Option<String>,
+    pub left: Option<String>,
+    pub right: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct XfEntry {
+    pub num_fmt_id: u32,
+    pub font_id: usize,
+    pub fill_id: usize,
+    pub border_id: usize,
+    pub align: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CellVisualStyle {
+    pub bg_color: Option<String>,
+    pub fg_color: Option<String>,
+    pub bold: bool,
+    pub italic: bool,
+    pub align: Option<String>,
+    pub border_top: Option<String>,
+    pub border_bottom: Option<String>,
+    pub border_left: Option<String>,
+    pub border_right: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct StyleRegistry {
     /// numFmtId -> format code string
     pub num_fmts: HashMap<u32, String>,
-    /// cellXfs index (s attribute) -> numFmtId
-    pub xf_to_num_fmt: Vec<u32>,
+    /// cellXfs entries
+    pub xfs: Vec<XfEntry>,
+    pub fonts: Vec<FontStyle>,
+    /// fill index -> solid hex color (#rrggbb) if any
+    pub fills: Vec<Option<String>>,
+    pub borders: Vec<BorderStyle>,
 }
 
 impl StyleRegistry {
@@ -30,47 +71,142 @@ impl StyleRegistry {
         let mut reader = Reader::from_str(&xml);
         let mut buf = Vec::new();
         let mut in_cell_xfs = false;
+        let mut in_fonts = false;
+        let mut in_fills = false;
+        let mut in_borders = false;
+
+        let mut cur_font: Option<FontStyle> = None;
+        let mut cur_fill_solid = false;
+        let mut cur_fill_color: Option<String> = None;
+        let mut cur_border: Option<BorderStyle> = None;
+        let mut cur_xf: Option<XfEntry> = None;
 
         loop {
             match reader.read_event_into(&mut buf) {
                 Ok(Event::Start(e)) => match e.local_name().as_ref() {
+                    b"fonts" => in_fonts = true,
+                    b"fills" => in_fills = true,
+                    b"borders" => in_borders = true,
                     b"cellXfs" => in_cell_xfs = true,
-                    b"xf" if in_cell_xfs => {
-                        let mut id = 0u32;
+                    b"numFmt" => parse_num_fmt_attrs(&e, &mut reg.num_fmts),
+                    b"font" if in_fonts => cur_font = Some(FontStyle::default()),
+                    b"b" if cur_font.is_some() => {
+                        if let Some(ref mut f) = cur_font {
+                            f.bold = !is_attr_zero(&e, b"val");
+                        }
+                    }
+                    b"i" if cur_font.is_some() => {
+                        if let Some(ref mut f) = cur_font {
+                            f.italic = !is_attr_zero(&e, b"val");
+                        }
+                    }
+                    b"color" if cur_font.is_some() => {
+                        if let Some(ref mut f) = cur_font {
+                            f.color = parse_xl_color(&e);
+                        }
+                    }
+                    b"fill" if in_fills => {
+                        cur_fill_solid = false;
+                        cur_fill_color = None;
+                    }
+                    b"patternFill" if in_fills => {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"numFmtId"
+                            if attr.key.as_ref() == b"patternType"
                                 && let Ok(v) = attr.unescape_value()
-                                && let Ok(n) = v.parse::<u32>()
+                                && v.eq_ignore_ascii_case("solid")
                             {
-                                id = n;
+                                cur_fill_solid = true;
                             }
                         }
-                        reg.xf_to_num_fmt.push(id);
                     }
-                    b"numFmt" => parse_num_fmt_attrs(&e, &mut reg.num_fmts),
+                    b"fgColor" if in_fills && cur_fill_solid => {
+                        cur_fill_color = parse_xl_color(&e);
+                    }
+                    b"border" if in_borders => cur_border = Some(BorderStyle::default()),
+                    b"top" | b"bottom" | b"left" | b"right" if cur_border.is_some() => {
+                        apply_border_side(&e, cur_border.as_mut().unwrap());
+                    }
+                    b"xf" if in_cell_xfs => {
+                        cur_xf = Some(parse_xf_attrs(&e));
+                    }
+                    b"alignment" if cur_xf.is_some() => {
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"horizontal"
+                                && let Ok(v) = attr.unescape_value()
+                            {
+                                cur_xf.as_mut().unwrap().align = Some(v.into_owned());
+                            }
+                        }
+                    }
                     _ => {}
                 },
                 Ok(Event::Empty(e)) => match e.local_name().as_ref() {
                     b"numFmt" => parse_num_fmt_attrs(&e, &mut reg.num_fmts),
+                    b"b" if cur_font.is_some() => {
+                        if let Some(ref mut f) = cur_font {
+                            f.bold = !is_attr_zero(&e, b"val");
+                        }
+                    }
+                    b"i" if cur_font.is_some() => {
+                        if let Some(ref mut f) = cur_font {
+                            f.italic = !is_attr_zero(&e, b"val");
+                        }
+                    }
+                    b"color" if cur_font.is_some() => {
+                        if let Some(ref mut f) = cur_font {
+                            f.color = parse_xl_color(&e);
+                        }
+                    }
+                    b"fgColor" if in_fills && cur_fill_solid => {
+                        cur_fill_color = parse_xl_color(&e);
+                    }
+                    b"fill" if in_fills => reg.fills.push(None),
+                    b"font" if in_fonts => reg.fonts.push(FontStyle::default()),
+                    b"border" if in_borders => reg.borders.push(BorderStyle::default()),
+                    b"top" | b"bottom" | b"left" | b"right" if cur_border.is_some() => {
+                        apply_border_side(&e, cur_border.as_mut().unwrap());
+                    }
                     b"xf" if in_cell_xfs => {
-                        let mut id = 0u32;
+                        reg.xfs.push(parse_xf_attrs(&e));
+                    }
+                    b"alignment" if cur_xf.is_some() => {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"numFmtId"
+                            if attr.key.as_ref() == b"horizontal"
                                 && let Ok(v) = attr.unescape_value()
-                                && let Ok(n) = v.parse::<u32>()
                             {
-                                id = n;
+                                cur_xf.as_mut().unwrap().align = Some(v.into_owned());
                             }
                         }
-                        reg.xf_to_num_fmt.push(id);
                     }
                     _ => {}
                 },
-                Ok(Event::End(e)) => {
-                    if e.local_name().as_ref() == b"cellXfs" {
-                        in_cell_xfs = false;
+                Ok(Event::End(e)) => match e.local_name().as_ref() {
+                    b"fonts" => in_fonts = false,
+                    b"fills" => in_fills = false,
+                    b"borders" => in_borders = false,
+                    b"cellXfs" => in_cell_xfs = false,
+                    b"font" if in_fonts => {
+                        if let Some(f) = cur_font.take() {
+                            reg.fonts.push(f);
+                        }
                     }
-                }
+                    b"fill" if in_fills => {
+                        reg.fills.push(if cur_fill_solid { cur_fill_color.take() } else { None });
+                        cur_fill_solid = false;
+                        cur_fill_color = None;
+                    }
+                    b"border" if in_borders => {
+                        if let Some(b) = cur_border.take() {
+                            reg.borders.push(b);
+                        }
+                    }
+                    b"xf" if in_cell_xfs => {
+                        if let Some(xf) = cur_xf.take() {
+                            reg.xfs.push(xf);
+                        }
+                    }
+                    _ => {}
+                },
                 Ok(Event::Eof) => break,
                 Err(_) => break,
                 _ => {}
@@ -102,13 +238,39 @@ impl StyleRegistry {
         m.insert(44, "$#,##0.00;($#,##0.00)".into());
         Self {
             num_fmts: m,
-            xf_to_num_fmt: Vec::new(),
+            xfs: Vec::new(),
+            fonts: Vec::new(),
+            fills: Vec::new(),
+            borders: Vec::new(),
         }
     }
 
     pub fn format_code_for_style(&self, style_idx: usize) -> Option<&str> {
-        let fmt_id = *self.xf_to_num_fmt.get(style_idx)?;
+        let fmt_id = self.xfs.get(style_idx)?.num_fmt_id;
         self.num_fmts.get(&fmt_id).map(|s| s.as_str())
+    }
+
+    pub fn visual_style(&self, style_idx: Option<usize>) -> CellVisualStyle {
+        let Some(idx) = style_idx else {
+            return CellVisualStyle::default();
+        };
+        let Some(xf) = self.xfs.get(idx) else {
+            return CellVisualStyle::default();
+        };
+        let font = self.fonts.get(xf.font_id);
+        let fill = self.fills.get(xf.fill_id).and_then(|c| c.clone());
+        let border = self.borders.get(xf.border_id);
+        CellVisualStyle {
+            bg_color: fill,
+            fg_color: font.and_then(|f| f.color.clone()),
+            bold: font.map(|f| f.bold).unwrap_or(false),
+            italic: font.map(|f| f.italic).unwrap_or(false),
+            align: xf.align.clone(),
+            border_top: border.and_then(|b| b.top.clone()),
+            border_bottom: border.and_then(|b| b.bottom.clone()),
+            border_left: border.and_then(|b| b.left.clone()),
+            border_right: border.and_then(|b| b.right.clone()),
+        }
     }
 
     pub fn format_number_for_style(&self, val: f64, style_idx: Option<usize>) -> String {
@@ -121,6 +283,152 @@ impl StyleRegistry {
             _ => default_pretty_number(val),
         }
     }
+}
+
+fn is_attr_zero(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> bool {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == key
+            && let Ok(v) = attr.unescape_value()
+            && (v == "0" || v.eq_ignore_ascii_case("false"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_xf_attrs(e: &quick_xml::events::BytesStart<'_>) -> XfEntry {
+    let mut xf = XfEntry::default();
+    for attr in e.attributes().flatten() {
+        match attr.key.as_ref() {
+            b"numFmtId" => {
+                if let Ok(v) = attr.unescape_value()
+                    && let Ok(n) = v.parse::<u32>()
+                {
+                    xf.num_fmt_id = n;
+                }
+            }
+            b"fontId" => {
+                if let Ok(v) = attr.unescape_value()
+                    && let Ok(n) = v.parse::<usize>()
+                {
+                    xf.font_id = n;
+                }
+            }
+            b"fillId" => {
+                if let Ok(v) = attr.unescape_value()
+                    && let Ok(n) = v.parse::<usize>()
+                {
+                    xf.fill_id = n;
+                }
+            }
+            b"borderId" => {
+                if let Ok(v) = attr.unescape_value()
+                    && let Ok(n) = v.parse::<usize>()
+                {
+                    xf.border_id = n;
+                }
+            }
+            _ => {}
+        }
+    }
+    xf
+}
+
+fn apply_border_side(e: &quick_xml::events::BytesStart<'_>, border: &mut BorderStyle) {
+    let mut style = None;
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == b"style"
+            && let Ok(v) = attr.unescape_value()
+        {
+            style = Some(v.into_owned());
+        }
+    }
+    if style.is_none() {
+        return;
+    }
+    match e.local_name().as_ref() {
+        b"top" => border.top = style,
+        b"bottom" => border.bottom = style,
+        b"left" => border.left = style,
+        b"right" => border.right = style,
+        _ => {}
+    }
+}
+
+fn parse_xl_color(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
+    let mut rgb = None;
+    let mut theme = None;
+    let mut tint = 0.0_f64;
+    for attr in e.attributes().flatten() {
+        match attr.key.as_ref() {
+            b"rgb" => {
+                if let Ok(v) = attr.unescape_value() {
+                    rgb = Some(v.into_owned());
+                }
+            }
+            b"theme" => {
+                if let Ok(v) = attr.unescape_value()
+                    && let Ok(n) = v.parse::<usize>()
+                {
+                    theme = Some(n);
+                }
+            }
+            b"tint" => {
+                if let Ok(v) = attr.unescape_value()
+                    && let Ok(t) = v.parse::<f64>()
+                {
+                    tint = t;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(raw) = rgb {
+        let hex = raw.trim_start_matches('#');
+        let rrggbb = if hex.len() == 8 {
+            &hex[2..8]
+        } else if hex.len() == 6 {
+            hex
+        } else {
+            return None;
+        };
+        if rrggbb.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(format!("#{}", rrggbb.to_ascii_lowercase()));
+        }
+    }
+    if let Some(t_idx) = theme {
+        // Office 2013+ default theme palette
+        let base: [u8; 3] = match t_idx {
+            0 => [255, 255, 255],
+            1 => [0, 0, 0],
+            2 => [231, 230, 230],
+            3 => [68, 84, 106],
+            4 => [68, 114, 196],
+            5 => [237, 125, 49],
+            6 => [165, 165, 165],
+            7 => [255, 192, 0],
+            8 => [91, 155, 213],
+            9 => [112, 173, 71],
+            _ => return None,
+        };
+        let apply_tint = |ch: u8| -> u8 {
+            let v = ch as f64;
+            let out = if tint < 0.0 {
+                v * (1.0 + tint)
+            } else {
+                v + (255.0 - v) * tint
+            };
+            out.clamp(0.0, 255.0).round() as u8
+        };
+        return Some(format!(
+            "#{:02x}{:02x}{:02x}",
+            apply_tint(base[0]),
+            apply_tint(base[1]),
+            apply_tint(base[2])
+        ));
+    }
+    None
 }
 
 fn parse_num_fmt_attrs(e: &quick_xml::events::BytesStart<'_>, map: &mut HashMap<u32, String>) {

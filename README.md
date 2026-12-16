@@ -5,11 +5,12 @@
 Single 17 MB native Rust binary. No 1 GB LibreOffice container. No `openpyxl` corruption of charts, pivot tables, `<x14:dataValidations>`, styles, or VBA macros.
 
 ## Why AI Agents Love It
-- **Built-in `photo` tool (`sheet_photo` over MCP):** Takes a crisp 2x PNG photo of any sheet or range in ~30 ms with Excel number formatting (`$#,##0;($#,##0)`, `0.0%`), blue formula corners, red error flags, `###` overflow warnings, **green edited-input highlights**, and **yellow recalculated-cell highlights**. Over MCP, `sheet_photo` returns an **inline base64 PNG image block** so vision-capable agents literally *see* the sheet in one tool call.
-- **Lossless OOXML editing:** Untouched ZIP parts stay byte-identical (verified by a SHA-256 preservation receipt on every write).
-- **Zero-LibreOffice recalculation:** 400+ Excel functions, dynamic arrays, `LET`/`LAMBDA`, in-memory `whatif`, and numerical `goalseek`.
+- **Built-in `photo` tool (`sheet_photo` over MCP) with native formatting fidelity:** Renders real workbook fills (RGB + Excel theme/tint colors), bold/italic fonts, horizontal alignments, `<mergeCell>` spans, accounting double borders, auto-fitted text widths, Excel number formatting (`$#,##0;($#,##0)`, `0.0%`), blue formula corners, red error flags, `###` overflow warnings, **green edited-input highlights**, and **yellow recalculated-cell highlights**. Over MCP, `sheet_photo` returns an **inline base64 PNG image block** so vision-capable agents literally *see* the sheet in one tool call.
+- **Scale up to 1,000,000+ formulas per worksheet:** Default limit raised to **2,000,000 formulas** for trusted local workbooks (configurable via `--max-formulas` or `SHEETFORGE_MAX_FORMULAS`). Verified on a **1,000,001-formula single-worksheet `.xlsx` (58.2 MB XML)**: full recalculation in **5.14 s**, `--no-recalc` surgical patch in **0.89 s**.
+- **Patch-only mode (`--no-recalc`):** Surgical OOXML editing that bypasses the calculation engine entirely for unsupported UDFs, exotic constructs, or massive workbooks — sets `fullCalcOnLoad="1"` so Excel refreshes cleanly on open while keeping all other ZIP parts byte-identical.
+- **Batch multi-input / multi-output scenarios (`sheetforge scenarios` / `sheet_scenarios`):** Evaluate arbitrary named multi-cell/multi-sheet scenario packs and record multiple formatted outputs in one fast in-memory pass (5 scenarios × 4 outputs in **2.5 ms**).
+- **Zero-LibreOffice financial engine:** 400+ Excel functions (`XIRR`, `XNPV`, `IRR`, `NPV`, `PMT`, `SUMPRODUCT`, `SUMIFS`, `INDEX/MATCH`, `XLOOKUP`, `LET`/`LAMBDA`, `FILTER`/`SORT`/`UNIQUE`, `EDATE`/`EOMONTH`/`YEARFRAC`/`NETWORKDAYS`) plus iterative circularity convergence, verified by `tests/financial_regression.py`.
 - **Structural edits + chart tracking:** `insert-rows` / `delete-rows` / `insert-cols` / `delete-cols` shift cell coordinates, `<mergeCell>`, `<autoFilter>`, same-sheet & cross-sheet formulas, **and embedded `xl/charts/chart*.xml` ranges**.
-- **Styled workbook creation:** `sheetforge create` builds board-ready `.xlsx` files with bold navy headers, frozen panes, auto-fitted column widths, and currency/percent/total styles — zero `openpyxl` needed.
 
 ## Install
 
@@ -50,16 +51,17 @@ Workbook with 16 ZIP parts: embedded `BarChart`, `<x14:dataValidations>`, hidden
 
 `sheetforge photo` / `render` (with Excel `$#,##0` formatting, zero LibreOffice): **26–36 ms (2x PNG)** | **31.5 ms (Vector PDF)**
 
-### 2. 10,003-Formula Scale Benchmark
+### 2. Scale & Financial Regression Benchmarks
 
 | Operation | Latency | Notes |
 |---|---:|---|
-| `openpyxl` load + edit + save (**no recalc**) | 100.4 ms | Leaves stale caches on disk |
+| `openpyxl` load + edit + save (**no recalc**, 10k formulas) | 100.4 ms | Leaves stale caches on disk |
 | **`sheetforge patch` (full 10,003-formula recalc + lossless save)** | **59.7 ms** | **1.7x faster than `openpyxl`** *while recalculating all 10k formulas* |
-| **`sheetforge audit` (verify all 10,003 formulas + caches)** | **39.3 ms** | Errors, stale caches, hardcoded overrides, `###` overflow |
-| **`sheetforge whatif` (10 scenarios on 10k-formula workbook)** | **28.8 ms** | In-memory sensitivity sweep |
-| **`sheetforge goalseek` (exact root solve on 10k-formula workbook)** | **29.4 ms** | Converged in 3 iterations |
-| **`sheetforge insert-rows` / `insert-cols` (formula + chart shifting)** | **2.3–8.6 ms** | Rewrites same-sheet, cross-sheet, and `xl/charts/*.xml` refs |
+| **`sheetforge patch` (150,001 formulas on one sheet)** | **696.8 ms** | Full recalc + 150,001 caches updated |
+| **`sheetforge patch` (1,000,001 formulas on one sheet, 58.2 MB XML)** | **5,143.8 ms** | Full recalc, exact sum diff `0.000000` |
+| **`sheetforge patch --no-recalc` (1,000,001 formulas on one sheet)** | **891.6 ms** | Surgical OOXML patch + `fullCalcOnLoad="1"` |
+| **`sheetforge scenarios` (5 multi-input scenarios × 4 outputs)** | **2.5 ms** | Formatted outputs in one in-memory pass |
+| **Financial regression suite (17/17 checks + circularity)** | **18.7 ms** | `XIRR`, `XNPV`, `IRR`, `NPV`, `PMT`, `SUMPRODUCT`, `SUMIFS`, `INDEX/MATCH`, `XLOOKUP`, `LET`/`LAMBDA`, `FILTER`, `UNIQUE`, `EDATE`/`EOMONTH`/`YEARFRAC`/`NETWORKDAYS`, iterative debt-interest circularity |
 
 ## Commands
 
@@ -104,7 +106,16 @@ sheetforge goalseek model.xlsx --target Model!F5=0 --vary Assumptions!B2 --apply
 # Create a styled, auto-sized, freshly calculated .xlsx from JSON
 sheetforge create spec.json -o model.xlsx
 
-# Built-in stdio MCP server (13 tools including inline-image `sheet_photo`)
+# Surgical patch-only mode (skip calc engine, set fullCalcOnLoad=1 for Excel)
+sheetforge patch huge_model.xlsx --no-recalc --set Inputs!B2=0.095 -o v2.xlsx
+
+# Custom formula limit override (default 2,000,000; or env SHEETFORGE_MAX_FORMULAS)
+sheetforge --max-formulas 3000000 patch massive.xlsx --set A1=1.25 -o v2.xlsx
+
+# Batch multi-input / multi-output named scenarios
+sheetforge scenarios model.xlsx --spec scenarios.json
+
+# Built-in stdio MCP server (14 tools including inline-image `sheet_photo` and `sheet_scenarios`)
 sheetforge mcp
 ```
 

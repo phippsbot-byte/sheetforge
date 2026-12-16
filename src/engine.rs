@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
@@ -17,9 +18,48 @@ use crate::render::{
 };
 use crate::style_writer::{SheetStyleSpec, apply_create_styles};
 use crate::xml_patch::{
-    PackageInventory, PreservationReceipt, compare_zip_parts, inject_formula_edits_lossless,
-    inspect_zip_package, parse_all_sheets_xml_meta, sha256_hex,
+    PackageInventory, PreservationReceipt, RawXmlEdit, RawXmlValue, compare_zip_parts,
+    inject_formula_edits_lossless, inject_raw_edits_lossless, inspect_zip_package,
+    parse_all_sheets_xml_meta, sha256_hex,
 };
+
+/// Default formula limit for trusted local workbooks (2,000,000 formulas; formualizer's raw default is 100k).
+pub const DEFAULT_MAX_FORMULAS: usize = 2_000_000;
+static MAX_FORMULAS_LIMIT: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_FORMULAS);
+
+pub fn set_max_formulas_limit(limit: usize) {
+    MAX_FORMULAS_LIMIT.store(limit.max(1_000), Ordering::Relaxed);
+}
+
+pub fn current_max_formulas_limit() -> usize {
+    let configured = MAX_FORMULAS_LIMIT.load(Ordering::Relaxed);
+    if configured == DEFAULT_MAX_FORMULAS
+        && let Ok(env_val) = std::env::var("SHEETFORGE_MAX_FORMULAS")
+        && let Ok(parsed) = env_val.trim().parse::<usize>()
+        && parsed >= 1_000
+    {
+        return parsed;
+    }
+    configured
+}
+
+/// Build `XlsxRecalculateOptions` scaled for trusted local workbooks up to `current_max_formulas_limit()`.
+pub fn workbook_recalc_options() -> XlsxRecalculateOptions {
+    let max_f = current_max_formulas_limit();
+    let mut opts = XlsxRecalculateOptions::workbook();
+    opts.limits.max_formula_cells = max_f;
+    opts.limits.max_cells = max_f.saturating_mul(10).max(20_000_000);
+    opts.limits.max_operation_roots = max_f;
+    opts.limits.max_affected_regions = max_f;
+    opts.limits.max_affected_work = (max_f as u64).saturating_mul(200).max(200_000_000);
+    opts.limits.max_input_bytes = 256 << 20;
+    opts.limits.max_expanded_bytes = 1024 << 20;
+    opts.limits.max_worksheet_bytes = 512 << 20;
+    opts.limits.max_output_bytes = 256 << 20;
+    opts.limits.max_text_bytes = 512 << 20;
+    opts.limits.max_affected_scratch_bytes = 128 << 20;
+    opts
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SheetSummary {
@@ -58,6 +98,7 @@ pub struct PatchReport {
     pub input_path: String,
     pub output_path: Option<String>,
     pub dry_run: bool,
+    pub recalculated: bool,
     pub elapsed_ms: f64,
     pub edits_applied: usize,
     pub formula_edits: usize,
@@ -566,12 +607,24 @@ pub fn load_edits_file(path: &Path) -> Result<Vec<String>> {
     }
 }
 
+#[allow(dead_code)]
 pub fn patch_file(
     path: &Path,
     edit_specs: &[String],
     output: Option<&Path>,
     in_place: bool,
     dry_run: bool,
+) -> Result<PatchReport> {
+    patch_file_with_options(path, edit_specs, output, in_place, dry_run, false)
+}
+
+pub fn patch_file_with_options(
+    path: &Path,
+    edit_specs: &[String],
+    output: Option<&Path>,
+    in_place: bool,
+    dry_run: bool,
+    no_recalc: bool,
 ) -> Result<PatchReport> {
     let t0 = Instant::now();
     if !is_xlsx_family(path) {
@@ -589,6 +642,110 @@ pub fn patch_file(
 
     // Build sparse set of occupied coordinates directly from XML (avoids O(max_r * max_c) dense scans)
     let xml_meta = parse_all_sheets_xml_meta(&orig_bytes).unwrap_or_default();
+
+    if no_recalc {
+        let inv = inspect_zip_package(&orig_bytes)?;
+        let default_sheet = inv
+            .sheet_xml_paths
+            .keys()
+            .next()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("workbook has no sheets"))?;
+
+        let mut raw_edits: Vec<RawXmlEdit> = Vec::with_capacity(edit_specs.len());
+        let mut value_count = 0usize;
+        let mut formula_count = 0usize;
+        let mut deltas = Vec::with_capacity(edit_specs.len());
+
+        for spec in edit_specs {
+            let (sheet_opt, row, col, parsed) = parse_edit_spec(spec)?;
+            let sheet = sheet_opt.unwrap_or_else(|| default_sheet.clone());
+            let before = xml_meta
+                .get(&sheet)
+                .and_then(|sm| sm.cells.get(&(row, col)))
+                .and_then(|cm| cm.cached_value.as_deref())
+                .map(normalize_cached_str)
+                .unwrap_or_default();
+
+            let (raw_val, after_str, formula_opt) = match parsed {
+                ParsedEditValue::Formula(f) => {
+                    formula_count += 1;
+                    let f_disp = if f.starts_with('=') { f.clone() } else { format!("={f}") };
+                    (RawXmlValue::Formula(f), String::from("<pending Excel recalc>"), Some(f_disp))
+                }
+                ParsedEditValue::Value(content) => {
+                    value_count += 1;
+                    match content {
+                        XlsxCellContent::Clear => (RawXmlValue::Clear, String::new(), None),
+                        XlsxCellContent::Number(n) => {
+                            (RawXmlValue::Number(n), format!("{n}"), None)
+                        }
+                        XlsxCellContent::Boolean(b) => (
+                            RawXmlValue::Bool(b),
+                            if b { "TRUE" } else { "FALSE" }.to_string(),
+                            None,
+                        ),
+                        XlsxCellContent::Text(s) => (RawXmlValue::Text(s.clone()), s, None),
+                        other => {
+                            let s = format!("{other:?}");
+                            (RawXmlValue::Text(s.clone()), s, None)
+                        }
+                    }
+                }
+            };
+
+            raw_edits.push(RawXmlEdit {
+                sheet: sheet.clone(),
+                row,
+                col,
+                value: raw_val,
+            });
+            deltas.push(CellDelta {
+                sheet,
+                cell: format_a1(row, col),
+                before,
+                after: after_str,
+                is_input: true,
+                formula: formula_opt,
+            });
+        }
+
+        let patched_bytes = inject_raw_edits_lossless(&orig_bytes, &raw_edits, true)?;
+        let preservation = compare_zip_parts(&orig_bytes, &patched_bytes)?;
+
+        let out_path_opt = if dry_run {
+            None
+        } else {
+            let dest: PathBuf = if let Some(out) = output {
+                out.to_path_buf()
+            } else if in_place {
+                path.to_path_buf()
+            } else {
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("workbook");
+                let ext = file_ext(path);
+                path.with_file_name(format!("{stem}.patched.{ext}"))
+            };
+            atomic_write_bytes(&dest, &patched_bytes)?;
+            Some(dest.display().to_string())
+        };
+
+        return Ok(PatchReport {
+            input_path: path.display().to_string(),
+            output_path: out_path_opt,
+            dry_run,
+            recalculated: false,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            edits_applied: edit_specs.len(),
+            formula_edits: formula_count,
+            value_edits: value_count,
+            formula_cells_total: 0,
+            cache_cells_changed: 0,
+            deltas,
+            new_errors: Vec::new(),
+            preservation: Some(preservation),
+        });
+    }
+
     let mut tracked_coords: BTreeSet<(String, u32, u32)> = BTreeSet::new();
     for (sheet_name, info) in &xml_meta {
         for &(r, c) in info.cells.keys() {
@@ -597,7 +754,7 @@ pub fn patch_file(
     }
 
     // Open workbook ONCE in source-preserving mode
-    let mut wb = Workbook::open_preserving(orig_bytes.clone(), XlsxRecalculateOptions::workbook())
+    let mut wb = Workbook::open_preserving(orig_bytes.clone(),    workbook_recalc_options())
         .map_err(|e| anyhow::anyhow!("failed to open workbook in source-preserving mode: {e}"))?;
     let default_sheet = wb
         .sheet_names()
@@ -643,7 +800,7 @@ pub fn patch_file(
         // FORMULA PATH: surgical XML formula injection + single recalc pass
         drop(wb);
         let working_bytes = inject_formula_edits_lossless(&orig_bytes, &formula_edits)?;
-        let mut after_wb = Workbook::open_preserving(working_bytes, XlsxRecalculateOptions::workbook())
+        let mut after_wb = Workbook::open_preserving(working_bytes,    workbook_recalc_options())
             .map_err(|e| anyhow::anyhow!("failed to open patched workbook for recalculation: {e}"))?;
         if !value_edits.is_empty() {
             after_wb
@@ -714,6 +871,7 @@ pub fn patch_file(
         input_path: path.display().to_string(),
         output_path: out_path_opt.map(|p| p.display().to_string()),
         dry_run,
+        recalculated: true,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         edits_applied: edit_specs.len(),
         formula_edits: formula_edits.len(),
@@ -733,7 +891,7 @@ pub fn recalc_file(path: &Path, output: Option<&Path>, in_place: bool) -> Result
     }
     let orig_bytes = std::fs::read(path)
         .with_context(|| format!("failed to read '{}'", path.display()))?;
-    let res = recalculate_xlsx_bytes(&orig_bytes, XlsxRecalculateOptions::workbook())
+    let res = recalculate_xlsx_bytes(&orig_bytes,    workbook_recalc_options())
         .map_err(|e| anyhow::anyhow!("recalculation failed: {e}"))?;
     let preservation = compare_zip_parts(&orig_bytes, &res.bytes)?;
 
@@ -771,7 +929,7 @@ pub fn audit_file(path: &Path) -> Result<AuditReport> {
         .with_context(|| format!("failed to read '{}'", path.display()))?;
     let xml_sheets = parse_all_sheets_xml_meta(&bytes)?;
 
-    let mut wb = Workbook::open_preserving(bytes, XlsxRecalculateOptions::workbook())
+    let mut wb = Workbook::open_preserving(bytes,    workbook_recalc_options())
         .map_err(|e| anyhow::anyhow!("failed to open workbook for audit: {e}"))?;
     wb.evaluate_all()
         .map_err(|e| anyhow::anyhow!("evaluation failed during audit: {e}"))?;
@@ -1074,17 +1232,17 @@ fn build_render_grid(
     };
     let sheet_name = parsed.sheet.unwrap_or_else(|| sheet_names[0].clone());
 
-    let (col_widths, xml_cells, style_reg) = if is_xlsx_family(path) {
+    let (col_widths, xml_cells, merged_ranges, style_reg) = if is_xlsx_family(path) {
         let bytes = std::fs::read(path)?;
         let styles = StyleRegistry::from_xlsx_bytes(&bytes);
         let sheets_meta = parse_all_sheets_xml_meta(&bytes).ok();
         let sheet_meta = sheets_meta.and_then(|mut m| m.remove(&sheet_name));
         match sheet_meta {
-            Some(s) => (s.col_widths, s.cells, styles),
-            None => (BTreeMap::new(), BTreeMap::new(), styles),
+            Some(s) => (s.col_widths, s.cells, s.merged_ranges, styles),
+            None => (BTreeMap::new(), BTreeMap::new(), Vec::new(), styles),
         }
     } else {
-        (BTreeMap::new(), BTreeMap::new(), StyleRegistry::default())
+        (BTreeMap::new(), BTreeMap::new(), Vec::new(), StyleRegistry::default())
     };
 
     let range = wb
@@ -1148,7 +1306,14 @@ fn build_render_grid(
                 overflow_risks_shown += 1;
             }
 
-            if !display.is_empty() || formula.is_some() || highlight.is_some() {
+            let visual = style_reg.visual_style(style_idx);
+            let has_visual_box = visual.bg_color.is_some()
+                || visual.border_top.is_some()
+                || visual.border_bottom.is_some()
+                || visual.border_left.is_some()
+                || visual.border_right.is_some();
+
+            if !display.is_empty() || formula.is_some() || highlight.is_some() || has_visual_box {
                 cells.insert(
                     (r, c),
                     RenderCell {
@@ -1158,6 +1323,7 @@ fn build_render_grid(
                         is_error,
                         overflow_risk,
                         highlight,
+                        visual,
                     },
                 );
             }
@@ -1180,6 +1346,7 @@ fn build_render_grid(
         end_col: c2,
         cells,
         col_widths,
+        merged_ranges,
         show_formulas,
     };
 
@@ -1271,7 +1438,7 @@ pub fn convert_file(
                 .to_xlsx_bytes()
                 .map_err(|e| anyhow::anyhow!("xlsx write failed: {e}"))?;
             // Immediately recalculate so cached values are populated on disk
-            let final_bytes = recalculate_xlsx_bytes(&raw_xlsx, XlsxRecalculateOptions::workbook())
+            let final_bytes = recalculate_xlsx_bytes(&raw_xlsx,    workbook_recalc_options())
                 .map(|r| r.bytes)
                 .unwrap_or(raw_xlsx);
             atomic_write_bytes(output, &final_bytes)?;
@@ -1391,7 +1558,7 @@ pub fn create_from_spec(spec: &CreateSpec, output: &Path) -> Result<CreateReport
         .to_xlsx_bytes()
         .map_err(|e| anyhow::anyhow!("failed to serialize xlsx: {e}"))?;
     let styled_xlsx = apply_create_styles(&raw_xlsx, &sheet_styles, &col_content_widths)?;
-    let recalc = recalculate_xlsx_bytes(&styled_xlsx, XlsxRecalculateOptions::workbook())
+    let recalc = recalculate_xlsx_bytes(&styled_xlsx,    workbook_recalc_options())
         .map_err(|e| anyhow::anyhow!("failed to evaluate newly created workbook: {e}"))?;
     atomic_write_bytes(output, &recalc.bytes)?;
 
@@ -1533,7 +1700,7 @@ pub fn whatif_file(
 
     let bytes = std::fs::read(path)
         .with_context(|| format!("failed to read '{}'", path.display()))?;
-    let mut wb = Workbook::open_preserving(bytes, XlsxRecalculateOptions::workbook())
+    let mut wb = Workbook::open_preserving(bytes,    workbook_recalc_options())
         .map_err(|e| anyhow::anyhow!("failed to open workbook: {e}"))?;
     let default_sheet = wb
         .sheet_names()
@@ -1666,7 +1833,7 @@ pub fn goalseek_file(
 
     let bytes = std::fs::read(path)
         .with_context(|| format!("failed to read '{}'", path.display()))?;
-    let mut wb = Workbook::open_preserving(bytes, XlsxRecalculateOptions::workbook())
+    let mut wb = Workbook::open_preserving(bytes,    workbook_recalc_options())
         .map_err(|e| anyhow::anyhow!("failed to open workbook: {e}"))?;
     let default_sheet = wb
         .sheet_names()
@@ -1798,4 +1965,231 @@ pub fn goalseek_file(
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         applied_output_path,
     })
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScenarioEntry {
+    pub name: String,
+    /// Map of "Sheet!A1" (or "A1") -> numeric, boolean, string, or null (clear)
+    #[serde(default)]
+    pub inputs: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScenarioSpec {
+    /// Output cell addresses to record for every scenario (e.g. ["Model!F2", "Model!F5", "Model!F7"])
+    pub outputs: Vec<String>,
+    /// Optional human-readable column labels for outputs (e.g. {"Model!F2": "FY Revenue"})
+    #[serde(default)]
+    pub output_labels: BTreeMap<String, String>,
+    /// Arbitrary list of named multi-input scenarios
+    pub scenarios: Vec<ScenarioEntry>,
+    /// Include an unedited "Baseline" row automatically (default: true)
+    #[serde(default = "default_true")]
+    pub include_baseline: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScenarioResultRow {
+    pub name: String,
+    pub inputs_applied: usize,
+    /// Output address -> formatted string (using workbook number format)
+    pub formatted_outputs: BTreeMap<String, String>,
+    /// Output address -> raw numeric or string value
+    pub raw_outputs: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScenariosReport {
+    pub path: String,
+    pub outputs: Vec<String>,
+    pub scenarios_evaluated: usize,
+    pub elapsed_ms: f64,
+    pub results: Vec<ScenarioResultRow>,
+    pub table: Vec<Vec<String>>,
+}
+
+/// Evaluate arbitrary named combinations of multi-cell/multi-sheet inputs with multiple recorded
+/// outputs in a single in-memory session (reusing workbook styles for formatted output values).
+pub fn scenarios_file(path: &Path, spec: &ScenarioSpec) -> Result<ScenariosReport> {
+    let t0 = Instant::now();
+    if !is_xlsx_family(path) {
+        bail!("scenarios requires an .xlsx/.xlsm file");
+    }
+    if spec.outputs.is_empty() {
+        bail!("scenarios requires at least one output cell");
+    }
+    if spec.scenarios.is_empty() && !spec.include_baseline {
+        bail!("scenarios requires at least one scenario");
+    }
+
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("failed to read '{}'", path.display()))?;
+    let style_reg = StyleRegistry::from_xlsx_bytes(&bytes);
+    let xml_meta = parse_all_sheets_xml_meta(&bytes).unwrap_or_default();
+
+    let mut wb = Workbook::open_preserving(bytes, workbook_recalc_options())
+        .map_err(|e| anyhow::anyhow!("failed to open workbook: {e}"))?;
+    let default_sheet = wb
+        .sheet_names()
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("workbook has no sheets"))?;
+
+    // Resolve output refs once
+    let mut resolved_outputs: Vec<(String, String, u32, u32, Option<usize>)> = Vec::new();
+    for out_str in &spec.outputs {
+        let cref = parse_cell_ref(out_str)?;
+        let sheet = cref.sheet.unwrap_or_else(|| default_sheet.clone());
+        let style_idx = xml_meta
+            .get(&sheet)
+            .and_then(|sm| sm.cells.get(&(cref.row, cref.col)))
+            .and_then(|cm| cm.style_idx);
+        resolved_outputs.push((out_str.clone(), sheet, cref.row, cref.col, style_idx));
+    }
+
+    // Collect every input coordinate touched across ALL scenarios so we can snapshot & restore cleanly
+    let mut touched_inputs: BTreeSet<(String, u32, u32)> = BTreeSet::new();
+    let mut parsed_scenarios: Vec<(String, Vec<(String, u32, u32, LiteralValue)>)> = Vec::new();
+
+    for sc in &spec.scenarios {
+        let mut overrides = Vec::with_capacity(sc.inputs.len());
+        for (addr, jval) in &sc.inputs {
+            let cref = parse_cell_ref(addr)?;
+            let sheet = cref.sheet.unwrap_or_else(|| default_sheet.clone());
+            touched_inputs.insert((sheet.clone(), cref.row, cref.col));
+            let lit = json_to_literal(jval);
+            overrides.push((sheet, cref.row, cref.col, lit));
+        }
+        parsed_scenarios.push((sc.name.clone(), overrides));
+    }
+
+    // Baseline evaluate + snapshot original values of every touched input cell
+    wb.evaluate_all()
+        .map_err(|e| anyhow::anyhow!("baseline evaluation failed: {e}"))?;
+    let mut baseline_inputs: BTreeMap<(String, u32, u32), LiteralValue> = BTreeMap::new();
+    for (sheet, r, c) in &touched_inputs {
+        let orig = wb.get_value(sheet, *r, *c).unwrap_or(LiteralValue::Empty);
+        baseline_inputs.insert((sheet.clone(), *r, *c), orig);
+    }
+
+    let read_outputs = |wb: &Workbook| -> (BTreeMap<String, String>, BTreeMap<String, serde_json::Value>) {
+        let mut formatted = BTreeMap::new();
+        let mut raw = BTreeMap::new();
+        for (label, sheet, r, c, style_idx) in &resolved_outputs {
+            let v = wb.get_value(sheet, *r, *c);
+            let (fmt_s, jv) = match v {
+                Some(LiteralValue::Number(n)) => (
+                    style_reg.format_number_for_style(n, *style_idx),
+                    serde_json::json!(n),
+                ),
+                Some(LiteralValue::Int(i)) => (
+                    style_reg.format_number_for_style(i as f64, *style_idx),
+                    serde_json::json!(i),
+                ),
+                Some(LiteralValue::Boolean(b)) => (
+                    if b { "TRUE" } else { "FALSE" }.to_string(),
+                    serde_json::json!(b),
+                ),
+                Some(LiteralValue::Text(s)) => (s.clone(), serde_json::json!(s)),
+                Some(LiteralValue::Error(e)) => {
+                    let s = e.to_string();
+                    (s.clone(), serde_json::json!(s))
+                }
+                Some(other) => {
+                    let s = format_literal(&other);
+                    (s.clone(), serde_json::json!(s))
+                }
+                None => (String::new(), serde_json::Value::Null),
+            };
+            formatted.insert(label.clone(), fmt_s);
+            raw.insert(label.clone(), jv);
+        }
+        (formatted, raw)
+    };
+
+    let mut results = Vec::new();
+    if spec.include_baseline {
+        let (fmt_out, raw_out) = read_outputs(&wb);
+        results.push(ScenarioResultRow {
+            name: "Baseline".to_string(),
+            inputs_applied: 0,
+            formatted_outputs: fmt_out,
+            raw_outputs: raw_out,
+        });
+    }
+
+    for (sc_name, overrides) in &parsed_scenarios {
+        // Reset all touched inputs back to baseline before applying this scenario
+        for ((sheet, r, c), orig) in &baseline_inputs {
+            wb.set_value(sheet, *r, *c, orig.clone())
+                .map_err(|e| anyhow::anyhow!("reset baseline {sheet}!{}: {e}", format_a1(*r, *c)))?;
+        }
+        for (sheet, r, c, lit) in overrides {
+            wb.set_value(sheet, *r, *c, lit.clone())
+                .map_err(|e| anyhow::anyhow!("apply scenario '{sc_name}' {sheet}!{}: {e}", format_a1(*r, *c)))?;
+        }
+        wb.evaluate_all()
+            .map_err(|e| anyhow::anyhow!("evaluation failed in scenario '{sc_name}': {e}"))?;
+        let (fmt_out, raw_out) = read_outputs(&wb);
+        results.push(ScenarioResultRow {
+            name: sc_name.clone(),
+            inputs_applied: overrides.len(),
+            formatted_outputs: fmt_out,
+            raw_outputs: raw_out,
+        });
+    }
+
+    // Build clean Markdown table
+    let mut header = vec!["Scenario".to_string()];
+    for out_addr in &spec.outputs {
+        let col_name = spec
+            .output_labels
+            .get(out_addr)
+            .cloned()
+            .unwrap_or_else(|| out_addr.clone());
+        header.push(col_name);
+    }
+    let mut table = vec![header];
+    for row in &results {
+        let mut line = vec![row.name.clone()];
+        for out_addr in &spec.outputs {
+            line.push(
+                row.formatted_outputs
+                    .get(out_addr)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+        }
+        table.push(line);
+    }
+
+    Ok(ScenariosReport {
+        path: path.display().to_string(),
+        outputs: spec.outputs.clone(),
+        scenarios_evaluated: results.len(),
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        results,
+        table,
+    })
+}
+
+fn json_to_literal(v: &serde_json::Value) -> LiteralValue {
+    match v {
+        serde_json::Value::Null => LiteralValue::Empty,
+        serde_json::Value::Bool(b) => LiteralValue::Boolean(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(f) = n.as_f64() {
+                LiteralValue::Number(f)
+            } else {
+                LiteralValue::Text(n.to_string())
+            }
+        }
+        serde_json::Value::String(s) => LiteralValue::Text(s.clone()),
+        other => LiteralValue::Text(other.to_string()),
+    }
 }

@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
 use crate::address::{col_to_letters, format_a1};
+use crate::format::CellVisualStyle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellHighlight {
@@ -19,6 +20,7 @@ pub struct RenderCell {
     pub is_error: bool,
     pub overflow_risk: bool,
     pub highlight: Option<CellHighlight>,
+    pub visual: CellVisualStyle,
 }
 
 #[derive(Debug, Clone)]
@@ -31,6 +33,7 @@ pub struct RenderGrid {
     pub end_col: u32,
     pub cells: BTreeMap<(u32, u32), RenderCell>,
     pub col_widths: BTreeMap<u32, f64>,
+    pub merged_ranges: Vec<(u32, u32, u32, u32)>,
     pub show_formulas: bool,
 }
 
@@ -75,27 +78,79 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
         }
     }
 
-    // Compute pixel column widths based on XML col widths and cell text lengths
+    // Build merge lookup: top-left -> (r2, c2) clamped to viewport, and set of covered non-anchor cells
+    let mut merge_spans: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
+    let mut merge_covered: BTreeSet<(u32, u32)> = BTreeSet::new();
+    for &(mr1, mc1, mr2, mc2) in &grid.merged_ranges {
+        if mr2 < grid.start_row || mr1 > grid.end_row || mc2 < grid.start_col || mc1 > grid.end_col {
+            continue;
+        }
+        let cr1 = mr1.max(grid.start_row);
+        let cc1 = mc1.max(grid.start_col);
+        let cr2 = mr2.min(grid.end_row);
+        let cc2 = mc2.min(grid.end_col);
+        if cr1 == cr2 && cc1 == cc2 {
+            continue;
+        }
+        merge_spans.insert((cr1, cc1), (cr2, cc2));
+        for rr in cr1..=cr2 {
+            for cc in cc1..=cc2 {
+                if (rr, cc) != (cr1, cc1) {
+                    merge_covered.insert((rr, cc));
+                }
+            }
+        }
+    }
+
+    // Compute pixel column widths respecting both Excel XML widths and real text lengths
+    // (skip horizontally-merged anchor text so a banner across A1:F1 doesn't bloat col A)
     let mut col_px: BTreeMap<u32, f64> = BTreeMap::new();
     for c in grid.start_col..=grid.end_col {
-        let mut max_chars = col_to_letters(c).len().max(7);
+        let mut max_text_px = (col_to_letters(c).len().max(7) as f64) * 7.6 + 20.0;
         for r in grid.start_row..=grid.end_row {
+            if let Some(&(_, mc2)) = merge_spans.get(&(r, c))
+                && mc2 > c
+            {
+                continue;
+            }
+            if merge_covered.contains(&(r, c)) {
+                continue;
+            }
             if let Some(cell) = grid.cells.get(&(r, c)) {
                 let text = if grid.show_formulas {
                     cell.formula.as_deref().unwrap_or(&cell.display)
                 } else {
                     &cell.display
                 };
-                max_chars = max_chars.max(text.chars().count().min(36));
+                let char_w = if cell.is_number || grid.show_formulas {
+                    7.4
+                } else if cell.visual.bold {
+                    7.6
+                } else {
+                    6.9
+                };
+                let needed = (text.chars().count().min(48) as f64) * char_w + 22.0;
+                max_text_px = max_text_px.max(needed);
             }
         }
         let px = if let Some(&xl_w) = grid.col_widths.get(&c) {
-            (xl_w * 7.8 + 16.0).clamp(64.0, 320.0)
+            let xl_px = (xl_w * 8.0 + 18.0).clamp(64.0, 380.0);
+            // Honor Excel width, but expand slightly if non-numeric text would clip badly
+            xl_px.max(max_text_px.min(360.0)).clamp(64.0, 380.0)
         } else {
-            (max_chars as f64 * 7.6 + 20.0).clamp(72.0, 290.0)
+            max_text_px.clamp(74.0, 360.0)
         };
         col_px.insert(c, px);
     }
+
+    // Check if workbook has explicit native styling (fills/borders/bold)
+    let has_native_styles = grid.cells.values().any(|c| {
+        c.visual.bg_color.is_some()
+            || c.visual.fg_color.is_some()
+            || c.visual.bold
+            || c.visual.border_bottom.is_some()
+            || c.visual.border_top.is_some()
+    });
 
     let grid_w: f64 = row_header_w + col_px.values().sum::<f64>();
     let n_rows = (grid.end_row.saturating_sub(grid.start_row) + 1) as f64;
@@ -172,10 +227,21 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
         x += w;
     }
 
-    // Rows
+    // Rows — precompute column X offsets for exact merged-cell geometry
+    let mut col_x: BTreeMap<u32, f64> = BTreeMap::new();
+    {
+        let mut cur_x = origin_x + row_header_w;
+        for c in grid.start_col..=grid.end_col {
+            col_x.insert(c, cur_x);
+            cur_x += col_px[&c];
+        }
+    }
+
+    let mut border_overlay = String::new();
+
     for (idx, r) in (grid.start_row..=grid.end_row).enumerate() {
         let y = origin_y + col_header_h + (idx as f64) * row_h;
-        let is_header_row = r == grid.start_row && idx == 0;
+        let is_header_row = !has_native_styles && r == grid.start_row && idx == 0;
 
         // Row number header
         svg.push_str(&format!(
@@ -186,31 +252,46 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
             ry = y + 17.0,
         ));
 
-        let mut cx = origin_x + row_header_w;
         for c in grid.start_col..=grid.end_col {
-            let w = col_px[&c];
-            let cell = grid.cells.get(&(r, c));
+            if merge_covered.contains(&(r, c)) {
+                continue;
+            }
+            let cx = col_x[&c];
+            let (span_w, span_h, is_merged) = if let Some(&(mr2, mc2)) = merge_spans.get(&(r, c)) {
+                let sw: f64 = (c..=mc2).map(|cc| col_px[&cc]).sum();
+                let sh: f64 = ((mr2 - r + 1) as f64) * row_h;
+                (sw, sh, true)
+            } else {
+                (col_px[&c], row_h, false)
+            };
 
-            let bg = match cell {
-                Some(cell) if cell.is_error => "#fee2e2",
-                Some(cell) if cell.highlight == Some(CellHighlight::InputEdited) => "#dcfce7",
-                Some(cell) if cell.highlight == Some(CellHighlight::RecalcChanged) => "#fef9c3",
-                Some(cell) if cell.overflow_risk => "#fef3c7",
-                _ if is_header_row => "#eff6ff",
-                _ if idx % 2 == 1 => "#f8fafc",
-                _ => "#ffffff",
+            let cell = grid.cells.get(&(r, c));
+            let native_bg = cell.and_then(|cl| cl.visual.bg_color.as_deref());
+
+            let (bg, diagnostic_override): (&str, bool) = match cell {
+                Some(cell) if cell.is_error => ("#fee2e2", true),
+                Some(cell) if cell.highlight == Some(CellHighlight::InputEdited) => ("#dcfce7", true),
+                Some(cell) if cell.highlight == Some(CellHighlight::RecalcChanged) => ("#fef9c3", true),
+                Some(cell) if cell.overflow_risk => ("#fef3c7", true),
+                _ if native_bg.is_some() => (native_bg.unwrap(), false),
+                _ if is_header_row => ("#eff6ff", false),
+                _ if !has_native_styles && idx % 2 == 1 => ("#f8fafc", false),
+                _ => ("#ffffff", false),
             };
 
             svg.push_str(&format!(
-                r##"<rect x="{cx:.1}" y="{y:.1}" width="{w:.1}" height="{row_h:.1}" fill="{bg}" stroke="#e2e8f0" stroke-width="1"/>
+                r##"<rect x="{cx:.1}" y="{y:.1}" width="{span_w:.1}" height="{span_h:.1}" fill="{bg}" stroke="#e2e8f0" stroke-width="1"/>
 "##
             ));
 
             if let Some(cell) = cell {
+                // Collect native workbook borders to draw in a dedicated top pass (never covered by adjacent cell fills)
+                draw_cell_borders(&mut border_overlay, cx, y, span_w, span_h, &cell.visual);
+
                 // Blue corner triangle indicates live formula cell
                 if cell.formula.is_some() {
-                    let tx1 = cx + w - 7.0;
-                    let tx2 = cx + w;
+                    let tx1 = cx + span_w - 7.0;
+                    let tx2 = cx + span_w;
                     let ty1 = y;
                     let ty2 = y + 7.0;
                     svg.push_str(&format!(
@@ -227,44 +308,80 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
                     &cell.display
                 };
 
-                let max_chars = ((w - 14.0) / 7.1).floor().max(3.0) as usize;
-                let text = truncate_to_chars(raw_text, max_chars);
+                if !raw_text.is_empty() {
+                    let char_px = if cell.is_number || grid.show_formulas { 7.1 } else { 6.6 };
+                    let max_chars = ((span_w - 14.0) / char_px).floor().max(3.0) as usize;
+                    let text = truncate_to_chars(raw_text, max_chars);
 
-                let fill = if cell.is_error {
-                    "#b91c1c"
-                } else if cell.overflow_risk {
-                    "#b45309"
-                } else if is_header_row {
-                    "#0f172a"
-                } else if cell.formula.is_some() && grid.show_formulas {
-                    "#1d4ed8"
-                } else {
-                    "#1e293b"
-                };
+                    let fill: &str = if cell.is_error {
+                        "#b91c1c"
+                    } else if cell.overflow_risk {
+                        "#b45309"
+                    } else if cell.formula.is_some() && grid.show_formulas {
+                        if is_dark_hex(bg) { "#93c5fd" } else { "#1d4ed8" }
+                    } else if !diagnostic_override {
+                        if let Some(ref fg) = cell.visual.fg_color {
+                            // Guard against white-on-white or dark-on-dark unreadable combos
+                            if is_dark_hex(bg) && is_dark_hex(fg) {
+                                "#ffffff"
+                            } else if !is_dark_hex(bg) && is_very_light_hex(fg) {
+                                "#0f172a"
+                            } else {
+                                fg.as_str()
+                            }
+                        } else if is_dark_hex(bg) {
+                            "#ffffff"
+                        } else if is_header_row {
+                            "#0f172a"
+                        } else {
+                            "#1e293b"
+                        }
+                    } else {
+                        "#0f172a"
+                    };
 
-                let weight = if is_header_row || cell.is_error {
-                    "700"
-                } else {
-                    "400"
-                };
+                    let weight = if cell.visual.bold || is_header_row || cell.is_error {
+                        "700"
+                    } else {
+                        "400"
+                    };
+                    let font_style = if cell.visual.italic { "italic" } else { "normal" };
 
-                let (text_x, anchor, cls) = if cell.is_number && !grid.show_formulas {
-                    (cx + w - 8.0, "end", "mono")
-                } else {
-                    (cx + 8.0, "start", if grid.show_formulas { "mono" } else { "font" })
-                };
+                    let align = cell.visual.align.as_deref().unwrap_or_else(|| {
+                        if cell.is_number && !grid.show_formulas {
+                            "right"
+                        } else if is_merged {
+                            "center"
+                        } else {
+                            "left"
+                        }
+                    });
 
-                svg.push_str(&format!(
-                    r##"<text x="{text_x:.1}" y="{ty:.1}" class="{cls}" font-size="11.5" font-weight="{weight}" fill="{fill}" text-anchor="{anchor}">{txt}</text>
+                    let cls = if (cell.is_number && !grid.show_formulas) || grid.show_formulas {
+                        "mono"
+                    } else {
+                        "font"
+                    };
+
+                    let (text_x, anchor) = match align {
+                        "right" => (cx + span_w - 8.0, "end"),
+                        "center" => (cx + span_w / 2.0, "middle"),
+                        _ => (cx + 8.0, "start"),
+                    };
+
+                    let ty = y + span_h / 2.0 + 4.5;
+                    svg.push_str(&format!(
+                        r##"<text x="{text_x:.1}" y="{ty:.1}" class="{cls}" font-size="11.5" font-weight="{weight}" font-style="{font_style}" fill="{fill}" text-anchor="{anchor}">{txt}</text>
 "##,
-                    ty = y + 17.5,
-                    txt = escape_svg(&text)
-                ));
+                        txt = escape_svg(&text)
+                    ));
+                }
             }
-
-            cx += w;
         }
     }
+
+    // Paint explicit cell borders above all cell fills/gridlines
+    svg.push_str(&border_overlay);
 
     // Legend footer
     let fy = origin_y + grid_h + 15.0;
@@ -275,6 +392,93 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
     ));
 
     svg
+}
+
+fn draw_cell_borders(
+    svg: &mut String,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    v: &CellVisualStyle,
+) {
+    let x2 = x + w;
+    let y2 = y + h;
+    if let Some(ref st) = v.border_top {
+        let sw = border_stroke_width(st);
+        svg.push_str(&format!(
+            r##"<line x1="{x:.1}" y1="{y:.1}" x2="{x2:.1}" y2="{y:.1}" stroke="#334155" stroke-width="{sw}"/>
+"##
+        ));
+    }
+    if let Some(ref st) = v.border_bottom {
+        if st.eq_ignore_ascii_case("double") {
+            let y_inner = y2 - 2.6;
+            let y_outer = y2 - 0.5;
+            svg.push_str(&format!(
+                r##"<line x1="{x:.1}" y1="{y_inner:.1}" x2="{x2:.1}" y2="{y_inner:.1}" stroke="#0f172a" stroke-width="1.0"/>
+<line x1="{x:.1}" y1="{y_outer:.1}" x2="{x2:.1}" y2="{y_outer:.1}" stroke="#0f172a" stroke-width="1.0"/>
+"##
+            ));
+        } else {
+            let sw = border_stroke_width(st);
+            svg.push_str(&format!(
+                r##"<line x1="{x:.1}" y1="{y2:.1}" x2="{x2:.1}" y2="{y2:.1}" stroke="#334155" stroke-width="{sw}"/>
+"##
+            ));
+        }
+    }
+    if let Some(ref st) = v.border_left {
+        let sw = border_stroke_width(st);
+        svg.push_str(&format!(
+            r##"<line x1="{x:.1}" y1="{y:.1}" x2="{x:.1}" y2="{y2:.1}" stroke="#334155" stroke-width="{sw}"/>
+"##
+        ));
+    }
+    if let Some(ref st) = v.border_right {
+        let sw = border_stroke_width(st);
+        svg.push_str(&format!(
+            r##"<line x1="{x2:.1}" y1="{y:.1}" x2="{x2:.1}" y2="{y2:.1}" stroke="#334155" stroke-width="{sw}"/>
+"##
+        ));
+    }
+}
+
+fn border_stroke_width(style: &str) -> &'static str {
+    match style {
+        "thick" => "2.2",
+        "medium" | "mediumDashed" => "1.6",
+        _ => "1.0",
+    }
+}
+
+fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
+    let h = hex.trim_start_matches('#');
+    if h.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+fn is_dark_hex(hex: &str) -> bool {
+    if let Some((r, g, b)) = parse_hex_rgb(hex) {
+        let lum = 0.299 * (r as f64) + 0.587 * (g as f64) + 0.114 * (b as f64);
+        lum < 128.0
+    } else {
+        false
+    }
+}
+
+fn is_very_light_hex(hex: &str) -> bool {
+    if let Some((r, g, b)) = parse_hex_rgb(hex) {
+        let lum = 0.299 * (r as f64) + 0.587 * (g as f64) + 0.114 * (b as f64);
+        lum > 235.0
+    } else {
+        false
+    }
 }
 
 fn load_fast_usvg_options() -> resvg::usvg::Options<'static> {

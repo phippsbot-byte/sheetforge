@@ -6,8 +6,9 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use crate::engine::{
-    CreateSpec, audit_file, convert_file, create_from_spec, diff_files, goalseek_file,
-    inspect_file, patch_file, photo_png_bytes, read_range, recalc_file, render_file, whatif_file,
+    CreateSpec, ScenarioSpec, audit_file, convert_file, create_from_spec, diff_files,
+    goalseek_file, inspect_file, patch_file_with_options, photo_png_bytes, read_range, recalc_file,
+    render_file, scenarios_file, set_max_formulas_limit, whatif_file,
 };
 use crate::structural::{StructuralOp, apply_structural_op};
 
@@ -132,7 +133,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sheet_patch",
-            "description": "Losslessly patch cell values and/or formulas in an .xlsx/.xlsm workbook without breaking charts, pivots, styles, or macros. Recalculates all formulas in-process and returns the full blast-radius diff plus byte-identical preservation receipt.",
+            "description": "Losslessly patch cell values and/or formulas in an .xlsx/.xlsm workbook without breaking charts, pivots, styles, or macros. By default recalculates all formulas in-process (up to 2M+ formulas, configurable via max_formulas) and returns blast-radius diff + preservation receipt. Set no_recalc=true for surgical patch-only OOXML edits on huge or unsupported workbooks (marks fullCalcOnLoad=1 for Excel).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -144,7 +145,9 @@ fn tool_definitions() -> Value {
                     },
                     "output": { "type": "string", "description": "Optional output path" },
                     "in_place": { "type": "boolean", "default": false },
-                    "dry_run": { "type": "boolean", "default": false }
+                    "dry_run": { "type": "boolean", "default": false },
+                    "no_recalc": { "type": "boolean", "default": false, "description": "Surgical OOXML patch-only mode without invoking the calculation engine" },
+                    "max_formulas": { "type": "integer", "description": "Optional max formula cell limit override (default 2000000)" }
                 },
                 "required": ["path", "edits"]
             }
@@ -268,6 +271,31 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "sheet_scenarios",
+            "description": "Run batch named scenarios with arbitrary multi-cell/multi-sheet input combinations and multiple recorded outputs in one fast in-memory pass (formatted with workbook styles).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "outputs": { "type": "array", "items": { "type": "string" }, "description": "Output cells to record, e.g. ['Model!F2', 'Model!F5', 'Model!F7']" },
+                    "output_labels": { "type": "object", "description": "Optional map of output cell -> display label" },
+                    "scenarios": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "inputs": { "type": "object", "description": "Map of 'Sheet!A1' -> value" }
+                            },
+                            "required": ["name", "inputs"]
+                        }
+                    },
+                    "include_baseline": { "type": "boolean", "default": true }
+                },
+                "required": ["path", "outputs", "scenarios"]
+            }
+        },
+        {
             "name": "sheet_structural",
             "description": "Losslessly insert or delete rows/columns in a worksheet while automatically shifting all cell coordinates, merges, dimensions, and formulas across ALL sheets (including cross-sheet refs) and recalculating cached values.",
             "inputSchema": {
@@ -328,6 +356,9 @@ fn dispatch_tool_content(name: &str, args: &Value) -> Result<Vec<Value>> {
 }
 
 fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
+    if let Some(limit) = args.get("max_formulas").and_then(|v| v.as_u64()) {
+        set_max_formulas_limit(limit as usize);
+    }
     match name {
         "sheet_inspect" => {
             let p = Path::new(req_str(args, "path")?);
@@ -351,7 +382,10 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             let output = args.get("output").and_then(|v| v.as_str()).map(Path::new);
             let in_place = args.get("in_place").and_then(|v| v.as_bool()).unwrap_or(false);
             let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
-            Ok(serde_json::to_value(patch_file(p, &edits, output, in_place, dry_run)?)?)
+            let no_recalc = args.get("no_recalc").and_then(|v| v.as_bool()).unwrap_or(false);
+            Ok(serde_json::to_value(patch_file_with_options(
+                p, &edits, output, in_place, dry_run, no_recalc,
+            )?)?)
         }
         "sheet_recalc" => {
             let p = Path::new(req_str(args, "path")?);
@@ -417,6 +451,16 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             Ok(serde_json::to_value(goalseek_file(
                 p, target, vary, tol, 64, apply,
             )?)?)
+        }
+        "sheet_scenarios" => {
+            let p = Path::new(req_str(args, "path")?);
+            let spec: ScenarioSpec = serde_json::from_value(json!({
+                "outputs": args.get("outputs").cloned().unwrap_or_else(|| json!([])),
+                "output_labels": args.get("output_labels").cloned().unwrap_or_else(|| json!({})),
+                "scenarios": args.get("scenarios").cloned().unwrap_or_else(|| json!([])),
+                "include_baseline": args.get("include_baseline").and_then(|v| v.as_bool()).unwrap_or(true),
+            }))?;
+            Ok(serde_json::to_value(scenarios_file(p, &spec)?)?)
         }
         "sheet_structural" => {
             let p = Path::new(req_str(args, "path")?);

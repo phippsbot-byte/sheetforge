@@ -4,12 +4,13 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use formualizer::{XlsxRecalculateOptions, recalculate_xlsx_bytes};
+use formualizer::recalculate_xlsx_bytes;
 use serde::Serialize;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
 use crate::address::{col_to_letters, format_a1, letters_to_col, parse_a1_coords};
+use crate::engine::workbook_recalc_options;
 use crate::xml_patch::{PreservationReceipt, compare_zip_parts, inspect_zip_package};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -531,7 +532,7 @@ pub fn apply_structural_op(
     }
 
     // Recalculate all formulas cleanly so every cached value reflects the structural edit
-    let recalc = recalculate_xlsx_bytes(&patched_zip, XlsxRecalculateOptions::workbook())
+    let recalc = recalculate_xlsx_bytes(&patched_zip, workbook_recalc_options())
         .map_err(|e| anyhow::anyhow!("post-structural recalculation failed: {e}"))?;
     let preservation = compare_zip_parts(&orig_bytes, &recalc.bytes)?;
 
