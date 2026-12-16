@@ -1,0 +1,361 @@
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+
+use anyhow::Result;
+use serde_json::{Value, json};
+
+use crate::engine::{
+    CreateSpec, audit_file, convert_file, create_from_spec, diff_files, goalseek_file,
+    inspect_file, patch_file, read_range, recalc_file, render_file, whatif_file,
+};
+
+pub fn run_mcp_server() -> Result<()> {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout().lock();
+
+    for line in stdin.lock().lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("parse error: {e}") }
+                });
+                writeln!(stdout, "{}", err)?;
+                stdout.flush()?;
+                continue;
+            }
+        };
+
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        // Notifications have no id and expect no response
+        if id.is_none() {
+            continue;
+        }
+        let id = id.unwrap();
+
+        let response = match method {
+            "initialize" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "sheetforge",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            }),
+            "ping" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {}
+            }),
+            "tools/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": tool_definitions() }
+            }),
+            "tools/call" => {
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                match dispatch_tool(name, &args) {
+                    Ok(payload) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{
+                                "type": "text",
+                                "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+                            }]
+                        }
+                    }),
+                    Err(e) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "isError": true,
+                            "content": [{
+                                "type": "text",
+                                "text": format!("error: {e}")
+                            }]
+                        }
+                    }),
+                }
+            }
+            _ => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("method not found: {method}") }
+            }),
+        };
+
+        writeln!(stdout, "{}", response)?;
+        stdout.flush()?;
+    }
+
+    Ok(())
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "sheet_inspect",
+            "description": "Fast, token-efficient structural overview of any .xlsx/.xlsm/.xls/.xlsb/.ods workbook: sheets, dimensions, header rows, formula/error counts, and embedded charts/pivots/macros.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute path to spreadsheet file" }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "sheet_read",
+            "description": "Read a sheet or A1 range (e.g. 'Model!A1:F20') from any .xlsx/.xlsm/.xls/.xlsb/.ods file, optionally including formulas.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "range": { "type": "string", "description": "Optional sheet or range like 'Sheet1!A1:D20'" },
+                    "formulas": { "type": "boolean", "default": false }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "sheet_patch",
+            "description": "Losslessly patch cell values and/or formulas in an .xlsx/.xlsm workbook without breaking charts, pivots, styles, or macros. Recalculates all formulas in-process and returns the full blast-radius diff plus byte-identical preservation receipt.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "edits": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "List of 'Sheet!A1=value' or 'Sheet!A1==SUM(B1:B5)' or 'Sheet!A1=clear'"
+                    },
+                    "output": { "type": "string", "description": "Optional output path" },
+                    "in_place": { "type": "boolean", "default": false },
+                    "dry_run": { "type": "boolean", "default": false }
+                },
+                "required": ["path", "edits"]
+            }
+        },
+        {
+            "name": "sheet_recalc",
+            "description": "Losslessly recalculate every formula in an .xlsx/.xlsm file and write fresh cached values to disk with zero LibreOffice dependency.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "output": { "type": "string" },
+                    "in_place": { "type": "boolean", "default": false }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "sheet_audit",
+            "description": "Audit a spreadsheet for Excel formula errors, stale/missing cached values (e.g. openpyxl writes), hardcoded overrides inside formula columns, and ### column-width overflow risks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "sheet_diff",
+            "description": "Semantic cell-by-cell diff of values and formulas between two spreadsheet files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file_a": { "type": "string" },
+                    "file_b": { "type": "string" }
+                },
+                "required": ["file_a", "file_b"]
+            }
+        },
+        {
+            "name": "sheet_render",
+            "description": "Render a sheet or range directly to a crisp 2x PNG or SVG without LibreOffice, with formula indicators, error highlights, and ### overflow detection.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "range": { "type": "string" },
+                    "output": { "type": "string", "description": "Output .png or .svg path" },
+                    "show_formulas": { "type": "boolean", "default": false }
+                },
+                "required": ["path", "output"]
+            }
+        },
+        {
+            "name": "sheet_convert",
+            "description": "Convert legacy .xls/.xlsb/.ods or .xlsx into .xlsx (with fresh formula caches), .csv, .json, or .md without LibreOffice.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string" },
+                    "output": { "type": "string" },
+                    "sheet": { "type": "string" }
+                },
+                "required": ["input", "output"]
+            }
+        },
+        {
+            "name": "sheet_create",
+            "description": "Create a brand-new .xlsx workbook from a JSON spec (sheets with rows/cells/formulas) with all formulas automatically recalculated and cached.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "output": { "type": "string" },
+                    "spec": { "type": "object" }
+                },
+                "required": ["output", "spec"]
+            }
+        },
+        {
+            "name": "sheet_whatif",
+            "description": "Run a 1D or 2D sensitivity / what-if matrix across live formulas in-memory without modifying the file. Evaluates dozens of scenarios in milliseconds.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "input": { "type": "string", "description": "Primary sweep like 'Assumptions!B2=1000000,1500000,2000000'" },
+                    "input2": { "type": "string", "description": "Optional second sweep for 2D grid like 'Assumptions!B3=0.15,0.20,0.25'" },
+                    "outputs": { "type": "array", "items": { "type": "string" }, "description": "Output cell(s) to observe, e.g. ['Model!F5']" }
+                },
+                "required": ["path", "input", "outputs"]
+            }
+        },
+        {
+            "name": "sheet_goalseek",
+            "description": "Numerically solve for the input cell value that makes a target formula cell equal a desired value (e.g. break-even revenue or hurdle IRR).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "target": { "type": "string", "description": "Target constraint like 'Model!F5=0'" },
+                    "vary": { "type": "string", "description": "Input cell to vary, e.g. 'Assumptions!B2'" },
+                    "tolerance": { "type": "number", "default": 1e-6 },
+                    "apply_output": { "type": "string", "description": "Optional path to write a losslessly patched workbook with the solved value" }
+                },
+                "required": ["path", "target", "vary"]
+            }
+        }
+    ])
+}
+
+fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("missing required string argument '{key}'"))
+}
+
+fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
+    match name {
+        "sheet_inspect" => {
+            let p = Path::new(req_str(args, "path")?);
+            Ok(serde_json::to_value(inspect_file(p)?)?)
+        }
+        "sheet_read" => {
+            let p = Path::new(req_str(args, "path")?);
+            let range = args.get("range").and_then(|v| v.as_str());
+            let formulas = args.get("formulas").and_then(|v| v.as_bool()).unwrap_or(false);
+            Ok(serde_json::to_value(read_range(p, range, formulas)?)?)
+        }
+        "sheet_patch" => {
+            let p = Path::new(req_str(args, "path")?);
+            let edits: Vec<String> = args
+                .get("edits")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| anyhow::anyhow!("missing required array argument 'edits'"))?
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+            let output = args.get("output").and_then(|v| v.as_str()).map(Path::new);
+            let in_place = args.get("in_place").and_then(|v| v.as_bool()).unwrap_or(false);
+            let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+            Ok(serde_json::to_value(patch_file(p, &edits, output, in_place, dry_run)?)?)
+        }
+        "sheet_recalc" => {
+            let p = Path::new(req_str(args, "path")?);
+            let output = args.get("output").and_then(|v| v.as_str()).map(Path::new);
+            let in_place = args.get("in_place").and_then(|v| v.as_bool()).unwrap_or(false);
+            Ok(serde_json::to_value(recalc_file(p, output, in_place)?)?)
+        }
+        "sheet_audit" => {
+            let p = Path::new(req_str(args, "path")?);
+            Ok(serde_json::to_value(audit_file(p)?)?)
+        }
+        "sheet_diff" => {
+            let a = Path::new(req_str(args, "file_a")?);
+            let b = Path::new(req_str(args, "file_b")?);
+            Ok(serde_json::to_value(diff_files(a, b)?)?)
+        }
+        "sheet_render" => {
+            let p = Path::new(req_str(args, "path")?);
+            let range = args.get("range").and_then(|v| v.as_str());
+            let out = Path::new(req_str(args, "output")?);
+            let show_formulas = args
+                .get("show_formulas")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            Ok(serde_json::to_value(render_file(p, range, out, show_formulas)?)?)
+        }
+        "sheet_convert" => {
+            let inp = Path::new(req_str(args, "input")?);
+            let out = Path::new(req_str(args, "output")?);
+            let sheet = args.get("sheet").and_then(|v| v.as_str());
+            Ok(serde_json::to_value(convert_file(inp, out, sheet)?)?)
+        }
+        "sheet_create" => {
+            let out = Path::new(req_str(args, "output")?);
+            let spec_val = args
+                .get("spec")
+                .ok_or_else(|| anyhow::anyhow!("missing required object argument 'spec'"))?;
+            let spec: CreateSpec = serde_json::from_value(spec_val.clone())?;
+            Ok(serde_json::to_value(create_from_spec(&spec, out)?)?)
+        }
+        "sheet_whatif" => {
+            let p = Path::new(req_str(args, "path")?);
+            let input = req_str(args, "input")?;
+            let input2 = args.get("input2").and_then(|v| v.as_str());
+            let outputs: Vec<String> = args
+                .get("outputs")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| anyhow::anyhow!("missing required array argument 'outputs'"))?
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+            Ok(serde_json::to_value(whatif_file(p, input, input2, &outputs)?)?)
+        }
+        "sheet_goalseek" => {
+            let p = Path::new(req_str(args, "path")?);
+            let target = req_str(args, "target")?;
+            let vary = req_str(args, "vary")?;
+            let tol = args.get("tolerance").and_then(|v| v.as_f64()).unwrap_or(1e-6);
+            let apply = args
+                .get("apply_output")
+                .and_then(|v| v.as_str())
+                .map(Path::new);
+            Ok(serde_json::to_value(goalseek_file(
+                p, target, vary, tol, 64, apply,
+            )?)?)
+        }
+        other => anyhow::bail!("unknown tool '{other}'"),
+    }
+}

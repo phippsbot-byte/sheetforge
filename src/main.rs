@@ -1,0 +1,486 @@
+mod address;
+mod engine;
+mod format;
+mod mcp;
+mod render;
+mod xml_patch;
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+use crate::engine::{
+    CreateSpec, audit_file, convert_file, create_from_spec, diff_files, format_markdown_table,
+    goalseek_file, inspect_file, patch_file, read_range, recalc_file, render_file, whatif_file,
+};
+
+#[derive(Parser)]
+#[command(
+    name = "sheetforge",
+    version,
+    about = "Lossless, zero-LibreOffice spreadsheet engine, CLI, and MCP server for AI agents"
+)]
+struct Cli {
+    /// Emit machine-readable JSON output
+    #[arg(long, global = true)]
+    json: bool,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Compact structural overview of any .xlsx/.xlsm/.xls/.xlsb/.ods workbook
+    Inspect { file: PathBuf },
+
+    /// Read a sheet or A1 range (e.g. Model!A1:F20)
+    Read {
+        file: PathBuf,
+        range: Option<String>,
+        /// Also include cell formulas
+        #[arg(long)]
+        formulas: bool,
+        /// Output format: md, csv, or json
+        #[arg(long, default_value = "md")]
+        format: String,
+    },
+
+    /// Losslessly patch values and/or formulas, recalculate, and print blast-radius diff + preservation receipt
+    Patch {
+        file: PathBuf,
+        /// Cell edit in the form Sheet!A1=value, Sheet!A1==SUM(B1:B5), or Sheet!A1=clear
+        #[arg(long = "set", required = true)]
+        edits: Vec<String>,
+        /// Destination file path (default: <stem>.patched.xlsx)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Overwrite input file atomically
+        #[arg(long)]
+        in_place: bool,
+        /// Compute full blast-radius diff without writing to disk
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Losslessly recalculate all formulas and write fresh cached values to disk
+    Recalc {
+        file: PathBuf,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        in_place: bool,
+    },
+
+    /// Audit a workbook for formula errors, stale caches, hardcoded overrides, and ### overflow risks
+    Audit { file: PathBuf },
+
+    /// Semantic cell-by-cell diff of values and formulas between two workbooks
+    Diff { file_a: PathBuf, file_b: PathBuf },
+
+    /// Render a sheet or range to a crisp 2x PNG, vector PDF, or SVG with zero LibreOffice dependency
+    Render {
+        file: PathBuf,
+        range: Option<String>,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Display formulas instead of calculated values
+        #[arg(long)]
+        show_formulas: bool,
+    },
+
+    /// Run an in-memory 1D or 2D sensitivity / what-if matrix across live formulas
+    Whatif {
+        file: PathBuf,
+        /// Primary sweep, e.g. Assumptions!B2=1000000,1400000,1800000
+        #[arg(long)]
+        input: String,
+        /// Optional second sweep for a 2D sensitivity grid, e.g. Assumptions!B3=0.15,0.22,0.30
+        #[arg(long)]
+        input2: Option<String>,
+        /// Output cell(s) to record, e.g. --output Model!F5
+        #[arg(short, long = "output", required = true)]
+        outputs: Vec<String>,
+    },
+
+    /// Numerically solve for the input value that makes a target formula equal a desired value
+    Goalseek {
+        file: PathBuf,
+        /// Target constraint, e.g. Model!F5=0
+        #[arg(long)]
+        target: String,
+        /// Input cell to vary, e.g. Assumptions!B2
+        #[arg(long)]
+        vary: String,
+        /// Convergence tolerance (default 1e-6)
+        #[arg(long, default_value_t = 1e-6)]
+        tolerance: f64,
+        /// Optional output path to write a losslessly patched workbook with the solved input
+        #[arg(short, long)]
+        apply: Option<PathBuf>,
+    },
+
+    /// Convert .xls/.xlsb/.ods/.xlsx to .xlsx (recalculated), .csv, .json, or .md
+    Convert {
+        input: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long)]
+        sheet: Option<String>,
+    },
+
+    /// Create a freshly calculated .xlsx from a JSON spec file
+    Create {
+        spec: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+
+    /// Start stdio MCP server for AI agents (Claude Code, Codex, Cursor, Hermes)
+    Mcp,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Inspect { file } => {
+            let report = inspect_file(&file)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "{} ({}, {} bytes) — inspected in {:.1} ms",
+                    report.path, report.format, report.size_bytes, report.elapsed_ms
+                );
+                println!("SHA-256: {}", report.sha256);
+                if let Some(pkg) = &report.package {
+                    println!(
+                        "Package: {} ZIP parts | charts: {} | pivots: {} | tables: {} | validations: {} | comments: {} | extLinks: {} | macros: {}",
+                        pkg.total_parts,
+                        pkg.charts,
+                        pkg.pivots,
+                        pkg.tables,
+                        pkg.data_validations,
+                        pkg.comments,
+                        pkg.external_links,
+                        if pkg.macros { "yes" } else { "no" }
+                    );
+                    if !pkg.hidden_sheets.is_empty() {
+                        println!("Hidden sheets: {}", pkg.hidden_sheets.join(", "));
+                    }
+                    if !pkg.named_ranges.is_empty() {
+                        let preview: Vec<String> = pkg
+                            .named_ranges
+                            .iter()
+                            .take(8)
+                            .map(|n| format!("{}={}", n.name, n.refers_to))
+                            .collect();
+                        println!(
+                            "Named ranges ({}): {}",
+                            pkg.named_ranges.len(),
+                            preview.join(", ")
+                        );
+                    }
+                    if let Some(cp) = &pkg.calc_props {
+                        println!(
+                            "CalcProps: mode={} | iterate={} | fullCalcOnLoad={}",
+                            cp.calc_mode.as_deref().unwrap_or("auto"),
+                            cp.iterate,
+                            cp.full_calc_on_load
+                        );
+                    }
+                }
+                for s in &report.sheets {
+                    println!(
+                        "  - {} ({}x{}, {} cells, {} formulas, {} errors)",
+                        s.name, s.rows, s.cols, s.non_empty_cells, s.formula_cells, s.error_cells
+                    );
+                    if !s.header_preview.is_empty() {
+                        println!("    headers: {}", s.header_preview.join(" | "));
+                    }
+                }
+            }
+        }
+        Commands::Read {
+            file,
+            range,
+            formulas,
+            format,
+        } => {
+            let res = read_range(&file, range.as_deref(), formulas)?;
+            if cli.json || format == "json" {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else if format == "csv" {
+                for row in &res.rows {
+                    let line: Vec<String> = row
+                        .iter()
+                        .map(|v| {
+                            if v.contains(',') || v.contains('"') || v.contains('\n') {
+                                format!("\"{}\"", v.replace('"', "\"\""))
+                            } else {
+                                v.clone()
+                            }
+                        })
+                        .collect();
+                    println!("{}", line.join(","));
+                }
+            } else {
+                println!("### {}\n", res.range);
+                if formulas && let Some(ref fgrid) = res.formulas {
+                    let merged: Vec<Vec<String>> = res
+                        .rows
+                        .iter()
+                        .zip(fgrid.iter())
+                        .map(|(vr, fr)| {
+                            vr.iter()
+                                .zip(fr.iter())
+                                .map(|(v, f)| match f {
+                                    Some(expr) => format!("{v} `{expr}`"),
+                                    None => v.clone(),
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    print!("{}", format_markdown_table(&merged));
+                } else {
+                    print!("{}", format_markdown_table(&res.rows));
+                }
+            }
+        }
+        Commands::Patch {
+            file,
+            edits,
+            output,
+            in_place,
+            dry_run,
+        } => {
+            let report = patch_file(&file, &edits, output.as_deref(), in_place, dry_run)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let mode = if report.dry_run { "DRY RUN" } else { "SAVED" };
+                println!(
+                    "[{mode}] {} edit(s) ({} value, {} formula) -> {} cell(s) changed | {} formula caches updated in {:.1} ms",
+                    report.edits_applied,
+                    report.value_edits,
+                    report.formula_edits,
+                    report.deltas.len(),
+                    report.cache_cells_changed,
+                    report.elapsed_ms
+                );
+                if let Some(ref out) = report.output_path {
+                    println!("Output: {out}");
+                }
+                if let Some(ref p) = report.preservation {
+                    println!(
+                        "Preservation receipt: {}/{} ZIP parts byte-identical (modified: {})",
+                        p.identical_parts,
+                        p.total_parts,
+                        if p.modified_parts.is_empty() {
+                            "none".to_string()
+                        } else {
+                            p.modified_parts.join(", ")
+                        }
+                    );
+                }
+                if !report.deltas.is_empty() {
+                    println!("Blast radius:");
+                    for d in &report.deltas {
+                        let tag = if d.is_input { "INPUT " } else { "RECALC" };
+                        let f_note = d
+                            .formula
+                            .as_deref()
+                            .map(|f| format!("  [{f}]"))
+                            .unwrap_or_default();
+                        println!(
+                            "  [{tag}] {}!{}: '{}' -> '{}'{}",
+                            d.sheet, d.cell, d.before, d.after, f_note
+                        );
+                    }
+                }
+                if !report.new_errors.is_empty() {
+                    println!("NEW ERRORS INTRODUCED:");
+                    for e in &report.new_errors {
+                        println!("  ! {e}");
+                    }
+                }
+            }
+        }
+        Commands::Recalc {
+            file,
+            output,
+            in_place,
+        } => {
+            let report = recalc_file(&file, output.as_deref(), in_place)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Recalculated {} formula(s) ({} cache(s) updated) in {:.1} ms -> {}",
+                    report.formula_cells,
+                    report.cache_cells_changed,
+                    report.elapsed_ms,
+                    report.output_path
+                );
+                println!(
+                    "Preservation receipt: {}/{} ZIP parts byte-identical",
+                    report.preservation.identical_parts, report.preservation.total_parts
+                );
+            }
+        }
+        Commands::Audit { file } => {
+            let report = audit_file(&file)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let status = if report.healthy { "HEALTHY" } else { "ISSUES FOUND" };
+                println!(
+                    "[{status}] {} — {} formulas audited in {:.1} ms (errors: {}, stale caches: {}, hardcoded overrides: {}, overflow risks: {})",
+                    report.path,
+                    report.total_formulas,
+                    report.elapsed_ms,
+                    report.error_count,
+                    report.stale_cache_count,
+                    report.hardcoded_override_count,
+                    report.overflow_risk_count
+                );
+                for issue in &report.issues {
+                    println!(
+                        "  [{}] {}!{} ({}): {}",
+                        issue.severity.to_uppercase(),
+                        issue.sheet,
+                        issue.cell,
+                        issue.kind,
+                        issue.message
+                    );
+                }
+            }
+        }
+        Commands::Diff { file_a, file_b } => {
+            let report = diff_files(&file_a, &file_b)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Diff {} vs {} — {} difference(s) in {:.1} ms",
+                    report.file_a, report.file_b, report.total_differences, report.elapsed_ms
+                );
+                for d in &report.differences {
+                    println!(
+                        "  {}!{}: '{}' -> '{}' (formulas: {:?} -> {:?})",
+                        d.sheet, d.cell, d.value_a, d.value_b, d.formula_a, d.formula_b
+                    );
+                }
+            }
+        }
+        Commands::Render {
+            file,
+            range,
+            output,
+            show_formulas,
+        } => {
+            let report = render_file(&file, range.as_deref(), &output, show_formulas)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Rendered {} -> {} ({}) in {:.1} ms",
+                    report.range, report.output_path, report.format, report.elapsed_ms
+                );
+            }
+        }
+        Commands::Whatif {
+            file,
+            input,
+            input2,
+            outputs,
+        } => {
+            let report = whatif_file(&file, &input, input2.as_deref(), &outputs)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "What-if ({}) — {} scenario(s) evaluated in {:.1} ms\n",
+                    report.mode, report.scenarios_evaluated, report.elapsed_ms
+                );
+                print!("{}", format_markdown_table(&report.table));
+            }
+        }
+        Commands::Goalseek {
+            file,
+            target,
+            vary,
+            tolerance,
+            apply,
+        } => {
+            let report = goalseek_file(&file, &target, &vary, tolerance, 64, apply.as_deref())?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let status = if report.converged {
+                    "CONVERGED"
+                } else {
+                    "BEST EFFORT"
+                };
+                println!(
+                    "[{status}] {} = {:.6} (was {:.6}) -> {} = {:.6} (target {:.6}, residual {:.2e}) in {} iters / {:.1} ms",
+                    report.vary_cell,
+                    report.solved_input,
+                    report.initial_input,
+                    report.target_cell,
+                    report.achieved_output,
+                    report.target_value,
+                    report.residual,
+                    report.iterations,
+                    report.elapsed_ms
+                );
+                if let Some(ref out) = report.applied_output_path {
+                    println!("Saved solved workbook losslessly to: {out}");
+                }
+            }
+        }
+        Commands::Convert {
+            input,
+            output,
+            sheet,
+        } => {
+            let report = convert_file(&input, &output, sheet.as_deref())?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Converted {} ({}) -> {} ({}) [{} sheet(s)] in {:.1} ms",
+                    report.input_path,
+                    report.input_format,
+                    report.output_path,
+                    report.output_format,
+                    report.sheets_converted,
+                    report.elapsed_ms
+                );
+            }
+        }
+        Commands::Create { spec, output } => {
+            let raw = std::fs::read_to_string(&spec)?;
+            let parsed: CreateSpec = serde_json::from_str(&raw)?;
+            let report = create_from_spec(&parsed, &output)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Created {} ({} sheet(s), {} formula(s) evaluated & cached) in {:.1} ms",
+                    report.output_path,
+                    report.sheets_created,
+                    report.formulas_calculated,
+                    report.elapsed_ms
+                );
+            }
+        }
+        Commands::Mcp => {
+            mcp::run_mcp_server()?;
+        }
+    }
+
+    Ok(())
+}
