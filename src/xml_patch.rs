@@ -1218,3 +1218,156 @@ fn read_all_zip_entries(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
     }
     Ok(map)
 }
+
+#[derive(Debug, Clone)]
+pub enum FormulaCacheValue {
+    Number(f64),
+    Bool(bool),
+    Text(String),
+    Error(String),
+}
+
+/// Losslessly inject `<v>` cached values into formula `<c>` cells that currently lack a `<v>`
+/// element (e.g., cells evaluated via Sheetforge's `ROW`/`COLUMN` array runtime extensions whose
+/// cached values formualizer's conservative publisher left blank).
+/// Every other ZIP part and worksheet byte is copied verbatim.
+pub fn backfill_formula_caches_lossless(
+    xlsx_bytes: &[u8],
+    caches: &BTreeMap<(String, u32, u32), FormulaCacheValue>,
+) -> Result<(Vec<u8>, usize)> {
+    if caches.is_empty() {
+        return Ok((xlsx_bytes.to_vec(), 0));
+    }
+
+    let mut archive = ZipArchive::new(Cursor::new(xlsx_bytes))?;
+    let sheet_targets = map_sheet_names_to_paths(&mut archive)?;
+
+    // Group caches by target worksheet ZIP path
+    let mut by_path: BTreeMap<String, BTreeMap<String, &FormulaCacheValue>> = BTreeMap::new();
+    for ((sheet, r, c), val) in caches {
+        if let Some(target) = sheet_targets.get(sheet) {
+            by_path
+                .entry(target.clone())
+                .or_default()
+                .insert(format_a1(*r, *c), val);
+        }
+    }
+    if by_path.is_empty() {
+        return Ok((xlsx_bytes.to_vec(), 0));
+    }
+
+    let mut total_injected = 0usize;
+    let mut out_buf = Vec::with_capacity(xlsx_bytes.len() + 4096);
+    {
+        let mut writer = ZipWriter::new(Cursor::new(&mut out_buf));
+        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i)?;
+            let name = file.name().to_string();
+            if let Some(cell_map) = by_path.get(&name) {
+                let mut xml = String::new();
+                file.read_to_string(&mut xml)?;
+                let (patched, n) = inject_missing_v_into_sheet_xml(&xml, cell_map);
+                total_injected += n;
+                writer.start_file(&name, opts)?;
+                writer.write_all(patched.as_bytes())?;
+            } else {
+                writer.raw_copy_file(file)?;
+            }
+        }
+        writer.finish()?;
+    }
+
+    Ok((out_buf, total_injected))
+}
+
+fn inject_missing_v_into_sheet_xml(
+    xml: &str,
+    cell_map: &BTreeMap<String, &FormulaCacheValue>,
+) -> (String, usize) {
+    let mut out = String::with_capacity(xml.len() + cell_map.len() * 24);
+    let mut pos = 0usize;
+    let mut injected = 0usize;
+
+    while let Some(rel_start) = xml[pos..].find("<c ") {
+        let start = pos + rel_start;
+        out.push_str(&xml[pos..start]);
+        let Some(rel_end) = xml[start..].find("</c>") else {
+            out.push_str(&xml[start..]);
+            pos = xml.len();
+            break;
+        };
+        let end = start + rel_end + 4;
+        let cell_xml = &xml[start..end];
+
+        // Extract r="A1" attribute from opening <c ...> tag
+        let open_end = cell_xml.find('>').unwrap_or(cell_xml.len());
+        let open_tag = &cell_xml[..open_end];
+        let cell_ref = extract_xml_attr(open_tag, "r");
+
+        if let Some(ref a1) = cell_ref
+            && let Some(val) = cell_map.get(a1.as_str())
+            && cell_xml.contains("<f")
+            && !cell_xml.contains("<v>")
+            && !cell_xml.contains("<v ")
+        {
+            let (t_attr, v_inner) = match val {
+                FormulaCacheValue::Number(n) => (None, format!("{n}")),
+                FormulaCacheValue::Bool(b) => (Some("b"), if *b { "1" } else { "0" }.to_string()),
+                FormulaCacheValue::Text(s) => (
+                    Some("str"),
+                    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"),
+                ),
+                FormulaCacheValue::Error(e) => (
+                    Some("e"),
+                    e.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"),
+                ),
+            };
+            // Ensure t="..." attribute on <c ...> matches the cached value type
+            let new_open = strip_xml_attr(open_tag, "t");
+            let new_open = if let Some(t) = t_attr {
+                format!("{new_open} t=\"{t}\"")
+            } else {
+                new_open
+            };
+            let body = &cell_xml[open_end + 1..cell_xml.len() - 4];
+            out.push_str(&new_open);
+            out.push('>');
+            out.push_str(body);
+            out.push_str("<v>");
+            out.push_str(&v_inner);
+            out.push_str("</v></c>");
+            injected += 1;
+        } else {
+            out.push_str(cell_xml);
+        }
+        pos = end;
+    }
+
+    if pos < xml.len() {
+        out.push_str(&xml[pos..]);
+    }
+    (out, injected)
+}
+
+fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
+    let needle = format!(" {attr}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let end = tag[start..].find('"')? + start;
+    Some(tag[start..end].to_string())
+}
+
+fn strip_xml_attr(tag: &str, attr: &str) -> String {
+    let needle = format!(" {attr}=\"");
+    if let Some(start) = tag.find(&needle)
+        && let Some(rel_end) = tag[start + needle.len()..].find('"')
+    {
+        let end = start + needle.len() + rel_end + 1;
+        let mut s = String::with_capacity(tag.len());
+        s.push_str(&tag[..start]);
+        s.push_str(&tag[end..]);
+        return s;
+    }
+    tag.to_string()
+}

@@ -1,5 +1,6 @@
 mod address;
 mod engine;
+mod engine_ext;
 mod format;
 mod mcp;
 mod render;
@@ -20,8 +21,8 @@ use crate::engine::{
     CreateSpec, ScenarioSpec, audit_file, audit_highlights_for_file, convert_file,
     create_from_spec, diff_files, format_markdown_table, goalseek_file, inspect_file,
     load_edits_file, patch_file_with_options, read_range, recalc_file,
-    render_file_with_highlights, render_file_with_prefs, scenarios_file, set_max_formulas_limit,
-    verify_file, whatif_file,
+    render_all_sheets_pdf_with_prefs, render_file_with_highlights, render_file_with_prefs,
+    scenarios_file, set_max_formulas_limit, verify_file, whatif_file,
 };
 use crate::render::{CellHighlight, RenderPrefs};
 use crate::structural::{StructuralOp, StructuralReport, apply_structural_op};
@@ -220,22 +221,28 @@ enum Commands {
         font_size: Option<f64>,
     },
 
-    /// Render a sheet or range to a crisp 2x PNG, vector PDF, or SVG with zero LibreOffice dependency
+    /// Render a sheet or range to a crisp 2x PNG, vector PDF, or SVG (use --all with .pdf for a multi-sheet board pack)
     Render {
         file: PathBuf,
         range: Option<String>,
         #[arg(short, long)]
         output: PathBuf,
+        /// Render all non-empty sheets into a single multi-page vector PDF pack
+        #[arg(long, alias = "all-sheets")]
+        all: bool,
         /// Display formulas instead of calculated values
         #[arg(long)]
         show_formulas: bool,
-        /// Chrome theme: navy, slate, emerald, crimson, modern, light, dark (env: SHEETFORGE_THEME)
+        /// Overlay audit findings directly onto cells
+        #[arg(long)]
+        audit: bool,
+        /// Chrome theme: navy, slate, emerald, crimson, modern, light, dark, or path to .thmx
         #[arg(long)]
         theme: Option<String>,
-        /// Preferred font family (e.g. "Aptos", "Calibri", "Helvetica Neue", "Arial") (env: SHEETFORGE_FONT)
+        /// Preferred font family (e.g. "Aptos", "Calibri", "Helvetica Neue", "Arial")
         #[arg(long)]
         font: Option<String>,
-        /// Preferred base font size in px (default 11.5) (env: SHEETFORGE_FONT_SIZE)
+        /// Preferred base font size in px (default 11.5)
         #[arg(long)]
         font_size: Option<f64>,
     },
@@ -918,13 +925,25 @@ fn main() -> Result<()> {
             file,
             range,
             output,
+            all,
             show_formulas,
+            audit,
             theme,
             font,
             font_size,
         } => {
             let prefs = resolve_render_prefs(theme, font, font_size);
-            let report = render_file_with_prefs(&file, range.as_deref(), &output, show_formulas, None, prefs)?;
+            let audit_hl = if audit {
+                Some(audit_highlights_for_file(&file)?)
+            } else {
+                None
+            };
+            let hl_ref = audit_hl.as_ref().map(|(m, _)| m);
+            let report = if all {
+                render_all_sheets_pdf_with_prefs(&file, &output, show_formulas, hl_ref, prefs)?
+            } else {
+                render_file_with_prefs(&file, range.as_deref(), &output, show_formulas, hl_ref, prefs)?
+            };
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {

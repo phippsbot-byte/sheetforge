@@ -811,3 +811,79 @@ pub fn write_render_output(grid: &RenderGrid, out_path: &Path) -> Result<String>
         other => bail!("unsupported render format '.{other}': use .png, .pdf, or .svg"),
     }
 }
+
+/// Stitch multiple rendered sheet grids into a single crisp multi-page vector PDF board pack.
+/// Each page is auto-sized to its worksheet's exact vector dimensions (zero rasterization).
+pub fn write_multipage_pdf(grids: &[RenderGrid], out_path: &Path) -> Result<usize> {
+    use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref};
+    use std::collections::HashMap;
+
+    if grids.is_empty() {
+        bail!("cannot write multi-page PDF with 0 sheets");
+    }
+
+    let mut alloc = Ref::new(1);
+    let catalog_id = alloc.bump();
+    let page_tree_id = alloc.bump();
+
+    let mut page_ids = Vec::with_capacity(grids.len());
+    let mut page_records = Vec::with_capacity(grids.len());
+
+    // Load font DB once across all sheets for blazing multi-sheet export speed
+    let extra_font = grids.first().and_then(|g| g.prefs.font_family.as_deref());
+    let opt = load_fast_usvg_options(extra_font);
+
+    for grid in grids {
+        let svg = render_grid_to_svg(grid);
+        let tree = resvg::usvg::Tree::from_str(&svg, &opt)
+            .with_context(|| format!("failed to parse SVG for sheet '{}'", grid.sheet))?;
+        let size = tree.size();
+        // Convert SVG CSS px (96 dpi) -> PDF pt (72 pt/in)
+        let w_pt = (size.width() * 0.75).max(72.0);
+        let h_pt = (size.height() * 0.75).max(72.0);
+
+        let (svg_chunk, raw_svg_id) =
+            svg2pdf::to_chunk(&tree, svg2pdf::ConversionOptions::default())
+                .map_err(|e| anyhow::anyhow!("PDF chunk failed for '{}': {e}", grid.sheet))?;
+
+        let mut id_map = HashMap::new();
+        let renumbered = svg_chunk.renumber(|old| *id_map.entry(old).or_insert_with(|| alloc.bump()));
+        let svg_id = *id_map
+            .get(&raw_svg_id)
+            .ok_or_else(|| anyhow::anyhow!("missing renumbered XObject ref"))?;
+
+        let page_id = alloc.bump();
+        let content_id = alloc.bump();
+        page_ids.push(page_id);
+        page_records.push((page_id, content_id, svg_id, w_pt, h_pt, renumbered));
+    }
+
+    let mut pdf = Pdf::new();
+    pdf.catalog(catalog_id).pages(page_tree_id);
+    pdf.pages(page_tree_id)
+        .kids(page_ids.iter().copied())
+        .count(page_ids.len() as i32);
+
+    let xobj_name = Name(b"S1");
+    for (page_id, content_id, svg_id, w_pt, h_pt, chunk) in page_records {
+        let mut page = pdf.page(page_id);
+        page.media_box(Rect::new(0.0, 0.0, w_pt, h_pt));
+        page.parent(page_tree_id);
+        page.contents(content_id);
+        let mut resources = page.resources();
+        resources.x_objects().pair(xobj_name, svg_id);
+        resources.finish();
+        page.finish();
+
+        let mut content = Content::new();
+        content
+            .transform([w_pt, 0.0, 0.0, h_pt, 0.0, 0.0])
+            .x_object(xobj_name);
+        pdf.stream(content_id, &content.finish());
+        pdf.extend(&chunk);
+    }
+
+    std::fs::write(out_path, pdf.finish())
+        .with_context(|| format!("failed to write multi-page PDF to {}", out_path.display()))?;
+    Ok(grids.len())
+}

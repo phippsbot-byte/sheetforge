@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use crate::engine::{
     CreateSpec, ScenarioSpec, audit_file, audit_highlights_for_file, convert_file,
     create_from_spec, diff_files, goalseek_file, inspect_file, patch_file_with_options,
-    photo_png_bytes_with_prefs, read_range, recalc_file, render_file_with_prefs, scenarios_file,
-    set_max_formulas_limit, verify_file, whatif_file,
+    photo_png_bytes_with_prefs, read_range, recalc_file, render_all_sheets_pdf_with_prefs,
+    render_file_with_prefs, scenarios_file, set_max_formulas_limit, verify_file, whatif_file,
 };
 use crate::render::RenderPrefs;
 use crate::structural::{StructuralOp, apply_structural_op};
@@ -211,14 +211,16 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sheet_render",
-            "description": "Render a sheet or range to a crisp 2x PNG, vector PDF, or SVG file on disk without LibreOffice, with Excel number formatting, native themes, dynamic row heights, and font/size preferences.",
+            "description": "Render a sheet or range to a crisp 2x PNG, vector PDF, or SVG file on disk (zero LibreOffice). Set all_sheets=true with a .pdf output for a multi-page vector PDF board pack.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
                     "range": { "type": "string" },
-                    "output": { "type": "string", "description": "Output .png, .pdf, or .svg path" },
+                    "output": { "type": "string", "description": "Destination .png, .pdf, or .svg path" },
+                    "all_sheets": { "type": "boolean", "default": false, "description": "Export every non-empty sheet as pages in one multi-page vector PDF" },
                     "show_formulas": { "type": "boolean", "default": false },
+                    "audit_overlay": { "type": "boolean", "default": false },
                     "theme": { "type": "string" },
                     "font": { "type": "string" },
                     "font_size": { "type": "number" }
@@ -483,19 +485,31 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             let p = Path::new(req_str(args, "path")?);
             let range = args.get("range").and_then(|v| v.as_str());
             let out = Path::new(req_str(args, "output")?);
+            let all_sheets = args
+                .get("all_sheets")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let show_formulas = args
                 .get("show_formulas")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let audit_overlay = args
+                .get("audit_overlay")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let prefs = extract_render_prefs(args);
-            Ok(serde_json::to_value(render_file_with_prefs(
-                p,
-                range,
-                out,
-                show_formulas,
-                None,
-                prefs,
-            )?)?)
+            let audit_hl = if audit_overlay {
+                Some(audit_highlights_for_file(p)?)
+            } else {
+                None
+            };
+            let hl_ref = audit_hl.as_ref().map(|(m, _)| m);
+            let rep = if all_sheets {
+                render_all_sheets_pdf_with_prefs(p, out, show_formulas, hl_ref, prefs)?
+            } else {
+                render_file_with_prefs(p, range, out, show_formulas, hl_ref, prefs)?
+            };
+            Ok(serde_json::to_value(rep)?)
         }
         "sheet_convert" => {
             let inp = Path::new(req_str(args, "input")?);

@@ -7,7 +7,6 @@ use anyhow::{Context, Result, bail};
 use calamine::{Data, Reader, open_workbook_auto};
 use formualizer::{
     LiteralValue, Workbook, XlsxCellContent, XlsxCellEdit, XlsxRecalculateOptions,
-    recalculate_xlsx_bytes,
 };
 use serde::{Deserialize, Serialize};
 
@@ -19,9 +18,9 @@ use crate::render::{
 };
 use crate::style_writer::{SheetStyleSpec, apply_create_styles};
 use crate::xml_patch::{
-    PackageInventory, PreservationReceipt, RawXmlEdit, RawXmlValue, compare_zip_parts,
-    inject_formula_edits_lossless, inject_raw_edits_lossless, inspect_zip_package,
-    parse_all_sheets_xml_meta, sha256_hex,
+    FormulaCacheValue, PackageInventory, PreservationReceipt, RawXmlEdit, RawXmlValue,
+    backfill_formula_caches_lossless, compare_zip_parts, inject_formula_edits_lossless,
+    inject_raw_edits_lossless, inspect_zip_package, parse_all_sheets_xml_meta, sha256_hex,
 };
 
 /// Default formula limit for trusted local workbooks (2,000,000 formulas; formualizer's raw default is 100k).
@@ -61,6 +60,70 @@ pub fn workbook_recalc_options() -> XlsxRecalculateOptions {
     opts.limits.max_text_bytes = 512 << 20;
     opts.limits.max_affected_scratch_bytes = 128 << 20;
     opts
+}
+
+/// Open an `.xlsx`/`.xlsm` in source-preserving mode and install Sheetforge's Excel-parity
+/// array `ROW()` / `COLUMN()` overrides BEFORE evaluation.
+fn open_preserving_extended(bytes: Vec<u8>, context: &str) -> Result<Workbook> {
+    let wb = Workbook::open_preserving(bytes, workbook_recalc_options())
+        .map_err(|e| explain_recalc_err(context, e))?;
+    crate::engine_ext::install_excel_extensions();
+    Ok(wb)
+}
+
+/// Convert an evaluated Workbook into preserved `.xlsx` bytes, backfilling any formula `<v>`
+/// caches left blank solely because Sheetforge's verified `ROW()` / `COLUMN()` array extensions
+/// were invoked.
+fn materialize_preserved_extended(
+    wb: &Workbook,
+    context: &str,
+) -> Result<formualizer::XlsxRecalculateResult> {
+    let mut res = wb
+        .to_preserved_xlsx_bytes()
+        .map_err(|e| explain_recalc_err(context, e))?;
+
+    if res.coverage != formualizer_workbook::SourceCalculationCoverage::Complete {
+        let parsed = parse_all_sheets_xml_meta(&res.bytes).unwrap_or_default();
+        let mut caches: BTreeMap<(String, u32, u32), FormulaCacheValue> = BTreeMap::new();
+        for (sheet, info) in &parsed {
+            for (&(r, c), meta) in &info.cells {
+                if meta.cached_value.as_deref().is_some_and(|s| !s.is_empty()) {
+                    continue;
+                }
+                if wb.get_formula(sheet, r, c).is_none() {
+                    continue;
+                }
+                if let Some(v) = wb.get_value(sheet, r, c) {
+                    let cv = match v {
+                        LiteralValue::Number(n) if n.is_finite() => FormulaCacheValue::Number(n),
+                        LiteralValue::Int(i) => FormulaCacheValue::Number(i as f64),
+                        LiteralValue::Boolean(b) => FormulaCacheValue::Bool(b),
+                        LiteralValue::Text(s) => FormulaCacheValue::Text(s),
+                        LiteralValue::Error(e) => FormulaCacheValue::Error(e.to_string()),
+                        _ => continue,
+                    };
+                    caches.insert((sheet.clone(), r, c), cv);
+                }
+            }
+        }
+        if !caches.is_empty() {
+            let (patched_bytes, injected) = backfill_formula_caches_lossless(&res.bytes, &caches)?;
+            res.bytes = patched_bytes;
+            res.cache_cells_changed = res.cache_cells_changed.max(injected);
+        }
+    }
+    Ok(res)
+}
+
+/// Recalculate raw `.xlsx`/`.xlsm` bytes with Sheetforge's Excel-parity runtime extensions enabled.
+fn recalculate_xlsx_bytes_extended(
+    bytes: &[u8],
+    context: &str,
+) -> Result<formualizer::XlsxRecalculateResult> {
+    let mut wb = open_preserving_extended(bytes.to_vec(), context)?;
+    wb.evaluate_all()
+        .map_err(|e| explain_recalc_err(context, e))?;
+    materialize_preserved_extended(&wb, context)
 }
 
 pub fn explain_recalc_err(context: &str, err: impl std::fmt::Display) -> anyhow::Error {
@@ -799,8 +862,10 @@ pub fn patch_file_with_options(
     }
 
     // Open workbook ONCE in source-preserving mode
-    let mut wb = Workbook::open_preserving(orig_bytes.clone(), workbook_recalc_options())
-        .map_err(|e| explain_recalc_err("failed to open workbook in source-preserving mode", e))?;
+    let mut wb = open_preserving_extended(
+        orig_bytes.clone(),
+        "failed to open workbook in source-preserving mode",
+    )?;
     let default_sheet = wb
         .sheet_names()
         .into_iter()
@@ -836,17 +901,17 @@ pub fn patch_file_with_options(
             .map_err(|e| anyhow::anyhow!("failed to apply cell edits: {e}"))?;
         wb.evaluate_all()
             .map_err(|e| anyhow::anyhow!("recalculation failed: {e}"))?;
-        let res = wb
-            .to_preserved_xlsx_bytes()
-            .map_err(|e| anyhow::anyhow!("failed to serialize preserved XLSX: {e}"))?;
+        let res = materialize_preserved_extended(&wb, "failed to serialize preserved XLSX")?;
         let snap = snapshot_sparse_cells(&wb, &tracked_coords, None);
         (snap, res)
     } else {
         // FORMULA PATH: surgical XML formula injection + single recalc pass
         drop(wb);
         let working_bytes = inject_formula_edits_lossless(&orig_bytes, &formula_edits)?;
-        let mut after_wb = Workbook::open_preserving(working_bytes,    workbook_recalc_options())
-            .map_err(|e| anyhow::anyhow!("failed to open patched workbook for recalculation: {e}"))?;
+        let mut after_wb = open_preserving_extended(
+            working_bytes,
+            "failed to open patched workbook for recalculation",
+        )?;
         if !value_edits.is_empty() {
             after_wb
                 .apply_preserving_edits(&value_edits)
@@ -855,9 +920,7 @@ pub fn patch_file_with_options(
         after_wb
             .evaluate_all()
             .map_err(|e| anyhow::anyhow!("recalculation failed: {e}"))?;
-        let res = after_wb
-            .to_preserved_xlsx_bytes()
-            .map_err(|e| anyhow::anyhow!("failed to serialize preserved XLSX: {e}"))?;
+        let res = materialize_preserved_extended(&after_wb, "failed to serialize preserved XLSX")?;
         let snap = snapshot_sparse_cells(&after_wb, &tracked_coords, None);
         (snap, res)
     };
@@ -936,8 +999,7 @@ pub fn recalc_file(path: &Path, output: Option<&Path>, in_place: bool) -> Result
     }
     let orig_bytes = std::fs::read(path)
         .with_context(|| format!("failed to read '{}'", path.display()))?;
-    let res = recalculate_xlsx_bytes(&orig_bytes, workbook_recalc_options())
-        .map_err(|e| explain_recalc_err("recalculation failed", e))?;
+    let res = recalculate_xlsx_bytes_extended(&orig_bytes, "recalculation failed")?;
     let preservation = compare_zip_parts(&orig_bytes, &res.bytes)?;
 
     let dest = if let Some(out) = output {
@@ -974,8 +1036,7 @@ pub fn audit_file(path: &Path) -> Result<AuditReport> {
         .with_context(|| format!("failed to read '{}'", path.display()))?;
     let xml_sheets = parse_all_sheets_xml_meta(&bytes)?;
 
-    let mut wb = Workbook::open_preserving(bytes, workbook_recalc_options())
-        .map_err(|e| explain_recalc_err("failed to open workbook for audit", e))?;
+    let mut wb = open_preserving_extended(bytes, "failed to open workbook for audit")?;
     wb.evaluate_all()
         .map_err(|e| anyhow::anyhow!("evaluation failed during audit: {e}"))?;
 
@@ -1014,25 +1075,10 @@ pub fn audit_file(path: &Path) -> Result<AuditReport> {
                 });
             }
 
-            // 2. Stale / missing cached value detection + engine compatibility checks
+            // 2. Stale / missing cached value detection
             if let Some(ref f) = formula {
                 total_formulas += 1;
                 formula_rows_by_col.entry(c).or_default().push(r);
-
-                let f_upper = f.to_ascii_uppercase();
-                if f_upper.contains("ROW(INDIRECT(")
-                    || (f_upper.contains("SUMPRODUCT(") && f_upper.contains("WEEKDAY(ROW("))
-                {
-                    issues.push(AuditIssue {
-                        severity: "warning".into(),
-                        kind: "engine_compat_warning".into(),
-                        sheet: sheet.clone(),
-                        cell: a1.clone(),
-                        message: format!(
-                            "formula {f} uses implicit array coercion over ROW()/INDIRECT() which formualizer 0.17 may evaluate as 0; verify against Excel or use `patch --no-recalc`"
-                        ),
-                    });
-                }
 
                 let cached = meta.cached_value.as_deref().unwrap_or("");
                 if cached.is_empty() && !val_str.is_empty() {
@@ -1185,8 +1231,7 @@ pub fn verify_file(path: &Path, tolerance: f64, max_mismatches: usize) -> Result
         .with_context(|| format!("failed to read '{}'", path.display()))?;
     let xml_sheets = parse_all_sheets_xml_meta(&bytes)?;
 
-    let mut wb = Workbook::open_preserving(bytes, workbook_recalc_options())
-        .map_err(|e| explain_recalc_err("failed to open workbook for verify", e))?;
+    let mut wb = open_preserving_extended(bytes, "failed to open workbook for verify")?;
     wb.evaluate_all()
         .map_err(|e| explain_recalc_err("evaluation failed during verify", e))?;
 
@@ -1195,7 +1240,7 @@ pub fn verify_file(path: &Path, tolerance: f64, max_mismatches: usize) -> Result
     let mut exact_matches = 0usize;
     let mut within_tolerance = 0usize;
     let mut uncached_formulas = 0usize;
-    let mut compat_warnings = 0usize;
+    let compat_warnings = 0usize;
     let mut max_abs_diff = 0.0f64;
     let mut max_rel_diff = 0.0f64;
     let mut all_mismatches: Vec<VerifyMismatch> = Vec::new();
@@ -1211,13 +1256,6 @@ pub fn verify_file(path: &Path, tolerance: f64, max_mismatches: usize) -> Result
             } else {
                 format!("={raw_f}")
             };
-
-            let f_upper = formula.to_ascii_uppercase();
-            if f_upper.contains("ROW(INDIRECT(")
-                || (f_upper.contains("SUMPRODUCT(") && f_upper.contains("WEEKDAY(ROW("))
-            {
-                compat_warnings += 1;
-            }
 
             let eval_val = wb.get_value(sheet, r, c);
             let eval_str = eval_val.as_ref().map(format_literal).unwrap_or_default();
@@ -1505,6 +1543,62 @@ pub fn render_file_with_prefs(
     })
 }
 
+/// Render EVERY visible worksheet in a workbook into a single multi-page vector PDF board pack.
+pub fn render_all_sheets_pdf_with_prefs(
+    path: &Path,
+    out_path: &Path,
+    show_formulas: bool,
+    highlights: Option<&BTreeMap<(String, u32, u32), CellHighlight>>,
+    prefs: RenderPrefs,
+) -> Result<RenderReport> {
+    let t0 = Instant::now();
+    let info = inspect_file(path)?;
+    if info.sheets.is_empty() {
+        bail!("workbook has no sheets");
+    }
+    let mut grids = Vec::new();
+    let mut total_formulas = 0usize;
+    let mut total_errors = 0usize;
+    let mut total_overflow = 0usize;
+
+    for s in &info.sheets {
+        if s.non_empty_cells == 0 {
+            continue;
+        }
+        let (grid, _, f, e, o) =
+            build_render_grid(path, Some(&s.name), show_formulas, highlights, prefs.clone())?;
+        grids.push(grid);
+        total_formulas += f;
+        total_errors += e;
+        total_overflow += o;
+    }
+    if grids.is_empty() {
+        let (grid, _, f, e, o) = build_render_grid(
+            path,
+            Some(&info.sheets[0].name),
+            show_formulas,
+            highlights,
+            prefs,
+        )?;
+        grids.push(grid);
+        total_formulas += f;
+        total_errors += e;
+        total_overflow += o;
+    }
+
+    let pages = crate::render::write_multipage_pdf(&grids, out_path)?;
+    Ok(RenderReport {
+        input_path: path.display().to_string(),
+        output_path: out_path.display().to_string(),
+        format: format!("pdf ({pages} pages)"),
+        range: format!("{pages} sheet(s)"),
+        formulas_shown: total_formulas,
+        errors_shown: total_errors,
+        overflow_risks_shown: total_overflow,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
 #[allow(dead_code)]
 pub fn photo_png_bytes(
     path: &Path,
@@ -1774,7 +1868,7 @@ pub fn convert_file(
                 .to_xlsx_bytes()
                 .map_err(|e| anyhow::anyhow!("xlsx write failed: {e}"))?;
             // Immediately recalculate so cached values are populated on disk
-            let final_bytes = recalculate_xlsx_bytes(&raw_xlsx,    workbook_recalc_options())
+            let final_bytes = recalculate_xlsx_bytes_extended(&raw_xlsx, "recalc after convert")
                 .map(|r| r.bytes)
                 .unwrap_or(raw_xlsx);
             atomic_write_bytes(output, &final_bytes)?;
@@ -1901,8 +1995,7 @@ pub fn create_from_spec(spec: &CreateSpec, output: &Path) -> Result<CreateReport
         spec.font_name.as_deref(),
         spec.font_size,
     )?;
-    let recalc = recalculate_xlsx_bytes(&styled_xlsx,    workbook_recalc_options())
-        .map_err(|e| anyhow::anyhow!("failed to evaluate newly created workbook: {e}"))?;
+    let recalc = recalculate_xlsx_bytes_extended(&styled_xlsx, "failed to evaluate newly created workbook")?;
     atomic_write_bytes(output, &recalc.bytes)?;
 
     Ok(CreateReport {
@@ -2117,8 +2210,7 @@ pub fn whatif_file(
 
     let bytes = std::fs::read(path)
         .with_context(|| format!("failed to read '{}'", path.display()))?;
-    let mut wb = Workbook::open_preserving(bytes, workbook_recalc_options())
-        .map_err(|e| explain_recalc_err("failed to open workbook", e))?;
+    let mut wb = open_preserving_extended(bytes, "failed to open workbook")?;
     let default_sheet = wb
         .sheet_names()
         .into_iter()
@@ -2250,8 +2342,7 @@ pub fn goalseek_file(
 
     let bytes = std::fs::read(path)
         .with_context(|| format!("failed to read '{}'", path.display()))?;
-    let mut wb = Workbook::open_preserving(bytes, workbook_recalc_options())
-        .map_err(|e| explain_recalc_err("failed to open workbook", e))?;
+    let mut wb = open_preserving_extended(bytes, "failed to open workbook")?;
     let default_sheet = wb
         .sheet_names()
         .into_iter()
@@ -2449,8 +2540,7 @@ pub fn scenarios_file(path: &Path, spec: &ScenarioSpec) -> Result<ScenariosRepor
     let style_reg = StyleRegistry::from_xlsx_bytes(&bytes);
     let xml_meta = parse_all_sheets_xml_meta(&bytes).unwrap_or_default();
 
-    let mut wb = Workbook::open_preserving(bytes, workbook_recalc_options())
-        .map_err(|e| explain_recalc_err("failed to open workbook", e))?;
+    let mut wb = open_preserving_extended(bytes, "failed to open workbook")?;
     let default_sheet = wb
         .sheet_names()
         .into_iter()
