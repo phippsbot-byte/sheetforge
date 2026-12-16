@@ -238,6 +238,7 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
     }
 
     let mut border_overlay = String::new();
+    let mut text_overlay = String::new();
 
     for (idx, r) in (grid.start_row..=grid.end_row).enumerate() {
         let y = origin_y + col_header_h + (idx as f64) * row_h;
@@ -309,10 +310,6 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
                 };
 
                 if !raw_text.is_empty() {
-                    let char_px = if cell.is_number || grid.show_formulas { 7.1 } else { 6.6 };
-                    let max_chars = ((span_w - 14.0) / char_px).floor().max(3.0) as usize;
-                    let text = truncate_to_chars(raw_text, max_chars);
-
                     let fill: &str = if cell.is_error {
                         "#b91c1c"
                     } else if cell.overflow_risk {
@@ -347,11 +344,10 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
                     };
                     let font_style = if cell.visual.italic { "italic" } else { "normal" };
 
+                    // Respect workbook horizontal alignment; default numbers right, text left
                     let align = cell.visual.align.as_deref().unwrap_or_else(|| {
                         if cell.is_number && !grid.show_formulas {
                             "right"
-                        } else if is_merged {
-                            "center"
                         } else {
                             "left"
                         }
@@ -363,25 +359,77 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
                         "font"
                     };
 
+                    // Excel text spillover: left-aligned non-numeric text spills across immediately
+                    // adjacent empty cells on the same row instead of truncating into whitespace.
+                    let mut text_avail_w = span_w;
+                    let mut spilled = false;
+                    if align == "left" && !cell.is_number && !grid.show_formulas && !is_merged {
+                        let char_px = 6.6;
+                        let needed_w = (raw_text.chars().count() as f64) * char_px + 16.0;
+                        if needed_w > text_avail_w {
+                            let mut next_c = c + 1;
+                            while next_c <= grid.end_col && text_avail_w < needed_w {
+                                if merge_covered.contains(&(r, next_c))
+                                    || merge_spans.contains_key(&(r, next_c))
+                                {
+                                    break;
+                                }
+                                let neighbor_has_text = grid
+                                    .cells
+                                    .get(&(r, next_c))
+                                    .map(|nc| !nc.display.is_empty() || nc.formula.is_some())
+                                    .unwrap_or(false);
+                                if neighbor_has_text {
+                                    break;
+                                }
+                                text_avail_w += col_px[&next_c];
+                                spilled = true;
+                                next_c += 1;
+                            }
+                        }
+                    }
+
+                    let char_px = if cell.is_number || grid.show_formulas { 7.1 } else { 6.6 };
+                    let max_chars = ((text_avail_w - 14.0) / char_px).floor().max(3.0) as usize;
                     let (text_x, anchor) = match align {
                         "right" => (cx + span_w - 8.0, "end"),
                         "center" => (cx + span_w / 2.0, "middle"),
                         _ => (cx + 8.0, "start"),
                     };
 
-                    let ty = y + span_h / 2.0 + 4.5;
-                    svg.push_str(&format!(
-                        r##"<text x="{text_x:.1}" y="{ty:.1}" class="{cls}" font-size="11.5" font-weight="{weight}" font-style="{font_style}" fill="{fill}" text-anchor="{anchor}">{txt}</text>
+                    let target_buf = if spilled { &mut text_overlay } else { &mut svg };
+
+                    // Multi-line word wrap inside tall merged callout boxes (2+ rows high)
+                    if is_merged && span_h >= row_h * 1.8 && raw_text.chars().count() > max_chars {
+                        let max_lines = ((span_h - 10.0) / 15.0).floor().max(1.0) as usize;
+                        let lines = wrap_text_lines(raw_text, max_chars, max_lines);
+                        let block_h = (lines.len() as f64) * 15.0;
+                        let start_y = y + ((span_h - block_h) / 2.0).max(4.0) + 11.5;
+                        for (li, line) in lines.iter().enumerate() {
+                            let ly = start_y + (li as f64) * 15.0;
+                            target_buf.push_str(&format!(
+                                r##"<text x="{text_x:.1}" y="{ly:.1}" class="{cls}" font-size="11.0" font-weight="{weight}" font-style="{font_style}" fill="{fill}" text-anchor="{anchor}">{txt}</text>
 "##,
-                        txt = escape_svg(&text)
-                    ));
+                                txt = escape_svg(line)
+                            ));
+                        }
+                    } else {
+                        let text = truncate_to_chars(raw_text, max_chars);
+                        let ty = y + span_h / 2.0 + 4.5;
+                        target_buf.push_str(&format!(
+                            r##"<text x="{text_x:.1}" y="{ty:.1}" class="{cls}" font-size="11.5" font-weight="{weight}" font-style="{font_style}" fill="{fill}" text-anchor="{anchor}">{txt}</text>
+"##,
+                            txt = escape_svg(&text)
+                        ));
+                    }
                 }
             }
         }
     }
 
-    // Paint explicit cell borders above all cell fills/gridlines
+    // Paint explicit cell borders and spilled text above all cell fills/gridlines
     svg.push_str(&border_overlay);
+    svg.push_str(&text_overlay);
 
     // Legend footer
     let fy = origin_y + grid_h + 15.0;
@@ -511,6 +559,37 @@ fn load_fast_usvg_options() -> resvg::usvg::Options<'static> {
         db.set_monospace_family("Menlo");
     }
     opt
+}
+
+fn wrap_text_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    if max_lines == 0 || max_chars == 0 {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        let wlen = word.chars().count();
+        let clen = cur.chars().count();
+        if clen == 0 {
+            cur.push_str(word);
+        } else if clen + 1 + wlen <= max_chars {
+            cur.push(' ');
+            cur.push_str(word);
+        } else {
+            lines.push(std::mem::take(&mut cur));
+            if lines.len() >= max_lines {
+                if let Some(last) = lines.last_mut() {
+                    *last = truncate_to_chars(&format!("{last} …"), max_chars);
+                }
+                return lines;
+            }
+            cur.push_str(word);
+        }
+    }
+    if !cur.is_empty() && lines.len() < max_lines {
+        lines.push(truncate_to_chars(&cur, max_chars));
+    }
+    lines
 }
 
 pub fn render_grid_to_png_bytes(grid: &RenderGrid) -> Result<Vec<u8>> {

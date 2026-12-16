@@ -9,27 +9,51 @@ use zip::{ZipArchive, ZipWriter};
 use crate::address::{parse_a1_coords, parse_range_ref};
 use crate::xml_patch::inspect_zip_package;
 
-/// Built-in style indices written into xl/styles.xml for newly created workbooks.
-/// 0 = default general
-/// 1 = header (bold white on dark navy #0F172A)
-/// 2 = currency ($#,##0;($#,##0))
-/// 3 = percent (0.0%)
-/// 4 = integer (#,##0)
-/// 5 = decimal (#,##0.00)
-/// 6 = total_label (bold, subtle slate fill #F1F5F9, top thin + bottom double border)
-/// 7 = total_currency (bold currency, subtle slate fill #F1F5F9, top thin + bottom double border)
+/// Built-in board-ready style indices written into xl/styles.xml for newly created workbooks.
+///  0 = general
+///  1 = header (bold white on dark navy #0F172A, centered)
+///  2 = currency ($#,##0;($#,##0);"-")
+///  3 = percent (0.0%)
+///  4 = integer (#,##0;(#,##0);"-")
+///  5 = decimal (#,##0.00;(#,##0.00);"-")
+///  6 = total / total_label (bold #0F172A, #F1F5F9 fill, top thin + bottom double)
+///  7 = total_currency (bold currency, #F1F5F9 fill, top thin + bottom double)
+///  8 = banner (bold white 13pt on #0F172A, centered)
+///  9 = subtitle (italic #1E3A8A 10pt on #DBEAFE, centered)
+/// 10 = section (bold white 11pt on #1E3A8A, centered)
+/// 11 = subtotal / subtotal_label (bold #0F172A, #F1F5F9 fill, top thin + bottom thin)
+/// 12 = subtotal_currency (bold currency, #F1F5F9 fill, top thin + bottom thin)
+/// 13 = highlight / highlight_label (bold #065F46, #ECFDF5 fill, top thin + bottom double)
+/// 14 = highlight_currency (bold #065F46 currency, #ECFDF5 fill, top thin + bottom double)
+/// 15 = highlight_percent (bold #065F46 percent, #ECFDF5 fill, top thin + bottom double)
+/// 16 = input (Wall Street blue #1D4ED8 on #EFF6FF)
+/// 17 = input_currency (Wall Street blue currency on #EFF6FF)
+/// 18 = input_percent (Wall Street blue percent on #EFF6FF)
+/// 19 = total_percent (bold percent, #F1F5F9 fill, top thin + bottom double)
+/// 20 = section_left (bold white 11pt on #1E3A8A, left-aligned)
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SheetStyleSpec {
     /// Style row 1 as a bold navy header row
     #[serde(default)]
     pub header_row: bool,
-    /// Freeze row 1 in Excel
+    /// Freeze row 1 in Excel (or use `freeze_row` for custom split row)
     #[serde(default)]
     pub freeze_header: bool,
+    /// Freeze top N rows in Excel (e.g. 4 freezes rows 1..=4, topLeftCell="A5")
+    #[serde(default)]
+    pub freeze_row: Option<u32>,
     /// Auto-size column widths from cell content (prevents ### in Excel)
     #[serde(default)]
     pub auto_width: bool,
-    /// Map of A1 range or single cell (e.g. "B2:F6", "B3") -> "currency" | "percent" | "integer" | "decimal" | "total" | "total_currency" | "header"
+    /// Merged cell ranges, e.g. ["A1:F1", "A2:F2"]
+    #[serde(default)]
+    pub merges: Vec<String>,
+    /// Map of A1 range or single cell (e.g. "B2:F6", "A1:F1") -> style name:
+    /// general | header | banner | subtitle | section | section_left |
+    /// currency | percent | integer | decimal |
+    /// subtotal | subtotal_currency | total | total_currency | total_percent |
+    /// highlight | highlight_currency | highlight_percent |
+    /// input | input_currency | input_percent
     #[serde(default)]
     pub formats: BTreeMap<String, String>,
     /// Optional explicit column widths (e.g. {"A": 24.0, "B": 15.0})
@@ -45,33 +69,55 @@ const STYLES_XML: &str = r##"<?xml version="1.0" encoding="UTF-8" standalone="ye
     <numFmt numFmtId="166" formatCode="#,##0;(#,##0);&quot;-&quot;"/>
     <numFmt numFmtId="167" formatCode="#,##0.00;(#,##0.00);&quot;-&quot;"/>
   </numFmts>
-  <fonts count="3">
+  <fonts count="7">
     <font><sz val="11"/><color rgb="FF1E293B"/><name val="Calibri"/></font>
     <font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>
     <font><b/><sz val="11"/><color rgb="FF0F172A"/><name val="Calibri"/></font>
+    <font><b/><sz val="13"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>
+    <font><i/><sz val="10"/><color rgb="FF1E3A8A"/><name val="Calibri"/></font>
+    <font><b/><sz val="11"/><color rgb="FF065F46"/><name val="Calibri"/></font>
+    <font><sz val="11"/><color rgb="FF1D4ED8"/><name val="Calibri"/></font>
   </fonts>
-  <fills count="4">
+  <fills count="8">
     <fill><patternFill patternType="none"/></fill>
     <fill><patternFill patternType="gray125"/></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FF0F172A"/><bgColor indexed="64"/></patternFill></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FFF1F5F9"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFDBEAFE"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF1E3A8A"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFECFDF5"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFEFF6FF"/><bgColor indexed="64"/></patternFill></fill>
   </fills>
-  <borders count="2">
+  <borders count="3">
     <border><left/><right/><top/><bottom/><diagonal/></border>
     <border><left/><right/><top style="thin"><color rgb="FF334155"/></top><bottom style="double"><color rgb="FF0F172A"/></bottom><diagonal/></border>
+    <border><left/><right/><top style="thin"><color rgb="FF334155"/></top><bottom style="thin"><color rgb="FF334155"/></bottom><diagonal/></border>
   </borders>
   <cellStyleXfs count="1">
     <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
   </cellStyleXfs>
-  <cellXfs count="8">
+  <cellXfs count="21">
     <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
-    <xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/>
+    <xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
     <xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
     <xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
     <xf numFmtId="166" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
     <xf numFmtId="167" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
     <xf numFmtId="0" fontId="2" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>
     <xf numFmtId="164" fontId="2" fillId="3" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"/>
+    <xf numFmtId="0" fontId="3" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="4" fillId="4" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="1" fillId="5" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="2" fillId="3" borderId="2" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>
+    <xf numFmtId="164" fontId="2" fillId="3" borderId="2" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"/>
+    <xf numFmtId="0" fontId="5" fillId="6" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>
+    <xf numFmtId="164" fontId="5" fillId="6" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"/>
+    <xf numFmtId="165" fontId="5" fillId="6" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"/>
+    <xf numFmtId="0" fontId="6" fillId="7" borderId="0" xfId="0" applyFont="1" applyFill="1"/>
+    <xf numFmtId="164" fontId="6" fillId="7" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1"/>
+    <xf numFmtId="165" fontId="6" fillId="7" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1"/>
+    <xf numFmtId="165" fontId="2" fillId="3" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"/>
+    <xf numFmtId="0" fontId="1" fillId="5" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
   </cellXfs>
   <cellStyles count="1">
     <cellStyle name="Normal" xfId="0" builtinId="0"/>
@@ -88,11 +134,24 @@ fn style_name_to_id(name: &str) -> Option<usize> {
         "decimal" | "number" | "float" => Some(5),
         "total" | "total_label" | "bold" => Some(6),
         "total_currency" | "total_money" => Some(7),
+        "banner" | "title" => Some(8),
+        "subtitle" => Some(9),
+        "section" | "table_header" => Some(10),
+        "subtotal" | "subtotal_label" => Some(11),
+        "subtotal_currency" | "subtotal_money" => Some(12),
+        "highlight" | "highlight_label" | "ebitda" => Some(13),
+        "highlight_currency" | "ebitda_currency" => Some(14),
+        "highlight_percent" | "ebitda_percent" => Some(15),
+        "input" | "assumption" => Some(16),
+        "input_currency" => Some(17),
+        "input_percent" => Some(18),
+        "total_percent" => Some(19),
+        "section_left" | "table_header_left" => Some(20),
         _ => None,
     }
 }
 
-/// Apply board-ready styles, number formats, column widths, and frozen headers onto an XLSX package.
+/// Apply board-ready styles, merged headers, number formats, column widths, and frozen panes onto an XLSX package.
 pub fn apply_create_styles(
     xlsx_bytes: &[u8],
     sheet_styles: &BTreeMap<String, SheetStyleSpec>,
@@ -242,9 +301,18 @@ fn style_worksheet_xml(
     }
     working.push_str(&xml[pos..]);
 
-    // 2. Inject <sheetViews> freeze_header if requested
-    if spec.freeze_header && !working.contains("<pane ") {
-        let freeze_block = r#"<sheetViews><sheetView tabSelected="1" workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>"#;
+    // 2. Inject <sheetViews> frozen pane if requested (`freeze_row` overrides `freeze_header`)
+    let freeze_split = spec
+        .freeze_row
+        .filter(|&r| r > 0)
+        .or_else(|| if spec.freeze_header { Some(1) } else { None });
+    if let Some(y_split) = freeze_split
+        && !working.contains("<pane ")
+    {
+        let top_left_row = y_split + 1;
+        let freeze_block = format!(
+            r#"<sheetViews><sheetView tabSelected="1" workbookViewId="0"><pane ySplit="{y_split}" topLeftCell="A{top_left_row}" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>"#
+        );
         if let Some(sv_start) = working.find("<sheetViews>")
             && let Some(sv_end_rel) = working[sv_start..].find("</sheetViews>")
         {
@@ -283,6 +351,28 @@ fn style_worksheet_xml(
         cols_xml.push_str("</cols>");
         if let Some(sd) = working.find("<sheetData") {
             working = format!("{}{}{}", &working[..sd], cols_xml, &working[sd..]);
+        }
+    }
+
+    // 4. Inject <mergeCells> for merged headers/banners right after </sheetData>
+    if !spec.merges.is_empty() && !working.contains("<mergeCells") {
+        let mut valid_merges = Vec::new();
+        for m in &spec.merges {
+            let trimmed = m.trim().to_ascii_uppercase();
+            if trimmed.contains(':') && parse_range_ref(&trimmed).is_ok() {
+                valid_merges.push(trimmed);
+            }
+        }
+        if !valid_merges.is_empty() {
+            let mut mc_xml = format!(r#"<mergeCells count="{}">"#, valid_merges.len());
+            for ref_str in &valid_merges {
+                mc_xml.push_str(&format!(r#"<mergeCell ref="{ref_str}"/>"#));
+            }
+            mc_xml.push_str("</mergeCells>");
+            if let Some(sd_end) = working.find("</sheetData>") {
+                let insert_at = sd_end + "</sheetData>".len();
+                working = format!("{}{}{}", &working[..insert_at], mc_xml, &working[insert_at..]);
+            }
         }
     }
 

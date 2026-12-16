@@ -1,0 +1,50 @@
+---
+name: sheetforge
+description: Use when editing, auditing, or building Excel workbooks.
+version: 0.5.0
+author: Phipps / Bolt
+license: MIT OR Apache-2.0
+metadata:
+  hermes:
+    tags: [excel, xlsx, spreadsheet, financial-modeling, mcp]
+    related_skills: [financial-model-audit, productivity-workspace-automation]
+---
+
+# Sheetforge — Native Spreadsheet Engine for Agents
+
+## When to Use
+Use whenever inspecting, editing, recalculating, auditing, diffing, or generating `.xlsx`/`.xlsm`/`.xls`/`.xlsb`/`.ods` spreadsheets. Always prefer `sheetforge` (CLI or MCP `sheet_*` tools) over `openpyxl` or LibreOffice.
+
+Use `sheetforge` (CLI or MCP `sheet_*` tools) instead of `openpyxl` or LibreOffice for `.xlsx`/`.xlsm`/`.xls`/`.xlsb`/`.ods` workbooks. It preserves untouched ZIP parts byte-identically (charts, `<x14:dataValidations>`, pivots, styles, VBA macros) and recalculates 400+ Excel formulas natively in milliseconds.
+
+## Standard Workflow
+
+1. **Inspect first:** `sheetforge inspect model.xlsx` (or `sheet_inspect`) — get sheet names, dimensions, hidden sheets, named ranges, formula count, and rich objects.
+2. **Read exact data + formulas:** `sheetforge read model.xlsx Sheet!A1:F20 --formulas` (or `sheet_read`).
+3. **Edit + recalculate + visually verify:**
+   ```bash
+   sheetforge patch model.xlsx \
+     --set Assumptions!B2=1800000 \
+     --set Assumptions!B3=0.30 \
+     -o v2.xlsx \
+     --photo verify.png
+   ```
+   Check blast-radius deltas, preservation receipt (`N/M identical ZIP parts`), and inspect `verify.png` (or call `sheet_photo` over MCP for an inline PNG).
+4. **Audit before delivering:** `sheetforge audit v2.xlsx` — confirm 0 formula errors, 0 stale caches, 0 hardcoded overrides, 0 `###` overflows.
+
+## Special Modes
+
+- **Huge workbooks (1M+ formulas):** Default limit is `2,000,000` formulas per workbook. Override with `--max-formulas <N>` or `SHEETFORGE_MAX_FORMULAS`.
+- **Patch-only fallback (`--no-recalc`):** If a workbook uses unsupported UDFs or exotic features the calc engine rejects, pass `--no-recalc` (MCP `no_recalc: true`). Edits XML surgically, strips stale `xl/calcChain.xml` on formula edits, and sets `fullCalcOnLoad="1"` so Excel recalculates on open. Never claim cached values are current after `--no-recalc`.
+- **Structural edits:** Use `insert-rows`, `delete-rows`, `insert-cols`, `delete-cols` (MCP `sheet_structural`) — rewrites same-sheet formulas, cross-sheet formulas, `<mergeCell>`, `<autoFilter>`, and `xl/charts/*.xml` series references automatically.
+- **Batch scenarios / sensitivities / goal seek:**
+  - Arbitrary multi-input / multi-output named packs: `sheetforge scenarios model.xlsx --spec scenarios.json` (MCP `sheet_scenarios`).
+  - 1D/2D grids: `sheetforge whatif`.
+  - Root solve: `sheetforge goalseek --target Model!F5=0 --vary Assumptions!B2 --apply out.xlsx`.
+- **Create board-ready workbooks from JSON:** `sheetforge create spec.json -o out.xlsx` supports merged banners (`merges`), `banner`/`subtitle`/`section`/`subtotal_currency`/`total_currency`/`highlight_currency`/`input_currency` styles, `freeze_row`, and auto-fitted column widths.
+
+## Pitfalls
+
+- Do not use `openpyxl` to edit existing corporate `.xlsx` files — it strips `<x14:dataValidations>`, VBA macros, and leaves formula caches stale.
+- Legacy `.xls`/`.xlsb`/`.ods` are read-only for `patch`; convert first with `sheetforge convert old.xls new.xlsx`.
+- Always check `photo` / `sheet_photo` visually on deliverables to catch `#REF!`, `#DIV/0!`, `###` overflows, or broken layouts before handing off.

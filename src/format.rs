@@ -231,6 +231,10 @@ impl StyleRegistry {
         m.insert(10, "0.00%".into());
         m.insert(11, "0.00E+00".into());
         m.insert(14, "yyyy-mm-dd".into());
+        m.insert(15, "d-mmm-yy".into());
+        m.insert(16, "d-mmm".into());
+        m.insert(17, "mmm-yy".into());
+        m.insert(22, "m/d/yyyy".into());
         m.insert(37, "#,##0;(#,##0)".into());
         m.insert(38, "#,##0;[Red](#,##0)".into());
         m.insert(39, "#,##0.00;(#,##0.00)".into());
@@ -282,6 +286,17 @@ impl StyleRegistry {
             Some(c) if !c.eq_ignore_ascii_case("General") => format_excel_number(val, c),
             _ => default_pretty_number(val),
         }
+    }
+
+    pub fn format_date_for_style(&self, serial: f64, style_idx: Option<usize>) -> String {
+        if !serial.is_finite() || !(1.0..2_958_466.0).contains(&serial) {
+            return default_pretty_number(serial);
+        }
+        let code = style_idx
+            .and_then(|s| self.format_code_for_style(s))
+            .filter(|c| is_excel_date_format(&strip_brackets(c)))
+            .unwrap_or("yyyy-mm-dd");
+        format_excel_date_serial(serial, &strip_brackets(code))
     }
 }
 
@@ -476,6 +491,10 @@ pub fn format_excel_number(val: f64, fmt_code: &str) -> String {
 
     // Strip color/locale tags like [Red], [$USD-409]
     let cleaned = strip_brackets(active);
+    if is_excel_date_format(&cleaned) && val >= 1.0 && val < 2_958_466.0 {
+        return format_excel_date_serial(val, &cleaned);
+    }
+
     let use_parens = negative && cleaned.contains('(') && cleaned.contains(')');
     let is_percent = cleaned.contains('%');
     let currency_prefix = if cleaned.contains('$') {
@@ -484,6 +503,8 @@ pub fn format_excel_number(val: f64, fmt_code: &str) -> String {
         "€"
     } else if cleaned.contains('£') {
         "£"
+    } else if cleaned.contains('₹') {
+        "₹"
     } else {
         ""
     };
@@ -515,6 +536,53 @@ pub fn format_excel_number(val: f64, fmt_code: &str) -> String {
         format!("-{currency_prefix}{formatted_num}{suffix}")
     } else {
         format!("{currency_prefix}{formatted_num}{suffix}")
+    }
+}
+
+fn is_excel_date_format(cleaned: &str) -> bool {
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.contains('#') || lower.contains('0') || lower.contains('%') {
+        return false;
+    }
+    lower.contains("yy") || lower.contains("dd") || lower.contains("mmm") || lower.contains("m/d") || lower.contains("d/m")
+}
+
+/// Convert Excel 1900-system date serial (handling Lotus 1-2-3 1900-02-29 leap bug) to (year, month, day).
+fn excel_serial_to_ymd(serial: i64) -> (i32, u32, u32) {
+    // Serial 1 = 1900-01-01; serial 60 = fictitious 1900-02-29; serial 61 = 1900-03-01.
+    // Days since Unix epoch (1970-01-01 = serial 25569):
+    let adjusted = if serial >= 60 { serial - 25569 } else { serial - 25568 };
+    // Howard Hinnant civil_from_days algorithm (exact proleptic Gregorian)
+    let z = adjusted + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year as i32, m as u32, d as u32)
+}
+
+pub fn format_excel_date_serial(val: f64, cleaned: &str) -> String {
+    let (y, m, d) = excel_serial_to_ymd(val.floor() as i64);
+    let lower = cleaned.to_ascii_lowercase();
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mon = MONTHS.get(m.saturating_sub(1) as usize).copied().unwrap_or("Jan");
+    if lower.contains("mmm") {
+        if lower.contains("yyyy") {
+            format!("{d:02}-{mon}-{y:04}")
+        } else {
+            format!("{d:02}-{mon}-{:02}", y.rem_euclid(100))
+        }
+    } else if lower.starts_with("yyyy") {
+        format!("{y:04}-{m:02}-{d:02}")
+    } else {
+        format!("{m}/{d}/{y:04}")
     }
 }
 

@@ -297,7 +297,14 @@ fn format_calamine_data(d: &Data) -> String {
         Data::String(s) => s.clone(),
         Data::Bool(b) => if *b { "TRUE".into() } else { "FALSE".into() },
         Data::Error(e) => format!("{e}"),
-        Data::DateTime(dt) => format_number(dt.as_f64()),
+        Data::DateTime(dt) => {
+            let f = dt.as_f64();
+            if (1.0..2_958_466.0).contains(&f) {
+                crate::format::format_excel_date_serial(f, "yyyy-mm-dd")
+            } else {
+                format_number(f)
+            }
+        }
         Data::DateTimeIso(s) | Data::DurationIso(s) => s.clone(),
     }
 }
@@ -1277,6 +1284,7 @@ fn build_render_grid(
             let display = match raw {
                 Some(Data::Int(i)) => style_reg.format_number_for_style(*i as f64, style_idx),
                 Some(Data::Float(f)) => style_reg.format_number_for_style(*f, style_idx),
+                Some(Data::DateTime(dt)) => style_reg.format_date_for_style(dt.as_f64(), style_idx),
                 Some(other) => format_calamine_data(other),
                 None => String::new(),
             };
