@@ -1141,6 +1141,255 @@ fn values_equivalent(cached: &str, calc: &str) -> bool {
     false
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifyMismatch {
+    pub sheet: String,
+    pub cell: String,
+    pub formula: String,
+    pub excel_cached: String,
+    pub sheetforge_eval: String,
+    pub abs_diff: Option<f64>,
+    pub rel_diff: Option<f64>,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifyReport {
+    pub path: String,
+    pub verdict: String,
+    pub recommendation: String,
+    pub tolerance: f64,
+    pub total_formulas: usize,
+    pub compared_formulas: usize,
+    pub exact_matches: usize,
+    pub within_tolerance: usize,
+    pub mismatches: usize,
+    pub uncached_formulas: usize,
+    pub compat_warnings: usize,
+    pub max_abs_diff: f64,
+    pub max_rel_diff: f64,
+    pub worst_mismatch: Option<VerifyMismatch>,
+    pub top_mismatches: Vec<VerifyMismatch>,
+    pub elapsed_ms: f64,
+}
+
+/// Compare every formula cell's Excel-saved cached `<v>` value on disk against a fresh in-memory
+/// Sheetforge recalculation, returning exact parity stats, worst deltas, and a SAFE / CAUTION /
+/// USE_NO_RECALC verdict.
+pub fn verify_file(path: &Path, tolerance: f64, max_mismatches: usize) -> Result<VerifyReport> {
+    let t0 = Instant::now();
+    if !is_xlsx_family(path) {
+        bail!("verify requires .xlsx/.xlsm; run `sheetforge convert` first");
+    }
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("failed to read '{}'", path.display()))?;
+    let xml_sheets = parse_all_sheets_xml_meta(&bytes)?;
+
+    let mut wb = Workbook::open_preserving(bytes, workbook_recalc_options())
+        .map_err(|e| explain_recalc_err("failed to open workbook for verify", e))?;
+    wb.evaluate_all()
+        .map_err(|e| explain_recalc_err("evaluation failed during verify", e))?;
+
+    let mut total_formulas = 0usize;
+    let mut compared_formulas = 0usize;
+    let mut exact_matches = 0usize;
+    let mut within_tolerance = 0usize;
+    let mut uncached_formulas = 0usize;
+    let mut compat_warnings = 0usize;
+    let mut max_abs_diff = 0.0f64;
+    let mut max_rel_diff = 0.0f64;
+    let mut all_mismatches: Vec<VerifyMismatch> = Vec::new();
+
+    for (sheet, xml_info) in &xml_sheets {
+        for (&(r, c), meta) in &xml_info.cells {
+            let Some(raw_f) = wb.get_formula(sheet, r, c) else {
+                continue;
+            };
+            total_formulas += 1;
+            let formula = if raw_f.starts_with('=') {
+                raw_f
+            } else {
+                format!("={raw_f}")
+            };
+
+            let f_upper = formula.to_ascii_uppercase();
+            if f_upper.contains("ROW(INDIRECT(")
+                || (f_upper.contains("SUMPRODUCT(") && f_upper.contains("WEEKDAY(ROW("))
+            {
+                compat_warnings += 1;
+            }
+
+            let eval_val = wb.get_value(sheet, r, c);
+            let eval_str = eval_val.as_ref().map(format_literal).unwrap_or_default();
+
+            let Some(ref cached_raw) = meta.cached_value else {
+                uncached_formulas += 1;
+                continue;
+            };
+            if cached_raw.is_empty() {
+                uncached_formulas += 1;
+                continue;
+            }
+            let cached_trimmed = cached_raw.trim();
+
+            compared_formulas += 1;
+
+            let cached_norm = match eval_val {
+                Some(LiteralValue::Boolean(_)) => match cached_trimmed {
+                    "1" => "TRUE",
+                    "0" => "FALSE",
+                    other => other,
+                },
+                _ => cached_raw.as_str(),
+            };
+
+            if let (Ok(c_num), Some(e_num)) = (
+                cached_trimmed.parse::<f64>(),
+                match eval_val {
+                    Some(LiteralValue::Number(n)) => Some(n),
+                    Some(LiteralValue::Int(i)) => Some(i as f64),
+                    _ => eval_str.trim().parse::<f64>().ok(),
+                },
+            ) {
+                let abs_d = (c_num - e_num).abs();
+                let denom = c_num.abs().max(e_num.abs()).max(1e-12);
+                let rel_d = abs_d / denom;
+                if abs_d > max_abs_diff {
+                    max_abs_diff = abs_d;
+                }
+                if rel_d > max_rel_diff {
+                    max_rel_diff = rel_d;
+                }
+                if abs_d <= 1e-12 {
+                    exact_matches += 1;
+                } else if abs_d <= tolerance || rel_d <= tolerance {
+                    within_tolerance += 1;
+                } else {
+                    all_mismatches.push(VerifyMismatch {
+                        sheet: sheet.clone(),
+                        cell: format_a1(r, c),
+                        formula,
+                        excel_cached: cached_norm.to_string(),
+                        sheetforge_eval: eval_str,
+                        abs_diff: Some(abs_d),
+                        rel_diff: Some(rel_d),
+                        kind: "numeric_diff".into(),
+                    });
+                }
+            } else if cached_norm == eval_str {
+                exact_matches += 1;
+            } else {
+                let kind = if eval_str.starts_with('#') || cached_norm.starts_with('#') {
+                    "error_diff"
+                } else {
+                    "value_diff"
+                };
+                all_mismatches.push(VerifyMismatch {
+                    sheet: sheet.clone(),
+                    cell: format_a1(r, c),
+                    formula,
+                    excel_cached: cached_norm.to_string(),
+                    sheetforge_eval: eval_str,
+                    abs_diff: None,
+                    rel_diff: None,
+                    kind: kind.into(),
+                });
+            }
+        }
+    }
+
+    all_mismatches.sort_by(|a, b| {
+        let score = |m: &VerifyMismatch| -> (u8, f64) {
+            match m.abs_diff {
+                Some(d) => (0, d),
+                None => (1, f64::INFINITY),
+            }
+        };
+        let sa = score(a);
+        let sb = score(b);
+        sb.0.cmp(&sa.0)
+            .then_with(|| sb.1.partial_cmp(&sa.1).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.sheet.cmp(&b.sheet))
+            .then_with(|| a.cell.cmp(&b.cell))
+    });
+
+    let mismatch_count = all_mismatches.len();
+    let worst_mismatch = all_mismatches.first().cloned();
+    let top_mismatches: Vec<VerifyMismatch> =
+        all_mismatches.into_iter().take(max_mismatches).collect();
+
+    let (verdict, recommendation) = if mismatch_count > 0 {
+        (
+            "USE_NO_RECALC".to_string(),
+            format!(
+                "{mismatch_count} of {compared_formulas} compared formula(s) diverged from Excel's saved cache (max abs diff {max_abs_diff:.4e}). Use `sheetforge patch --no-recalc` for surgical edits on this workbook, or inspect top_mismatches before recalculating."
+            ),
+        )
+    } else if compat_warnings > 0 {
+        (
+            "CAUTION".to_string(),
+            format!(
+                "All {compared_formulas} cached formula(s) matched within {tolerance:e}, but {compat_warnings} formula(s) match known ROW/INDIRECT array patterns. Verify affected cells in Excel."
+            ),
+        )
+    } else if compared_formulas == 0 && total_formulas > 0 {
+        (
+            "CAUTION".to_string(),
+            format!(
+                "Workbook has {total_formulas} formula(s) but 0 Excel-cached values on disk to compare against. Run `sheetforge recalc` or open/save in Excel first."
+            ),
+        )
+    } else {
+        (
+            "SAFE".to_string(),
+            format!(
+                "100% parity: {compared_formulas}/{compared_formulas} cached formula(s) matched Excel within {tolerance:e} (exact: {exact_matches}, within_tol: {within_tolerance}, max_abs_diff: {max_abs_diff:.3e}). Safe for full native recalculation."
+            ),
+        )
+    };
+
+    Ok(VerifyReport {
+        path: path.display().to_string(),
+        verdict,
+        recommendation,
+        tolerance,
+        total_formulas,
+        compared_formulas,
+        exact_matches,
+        within_tolerance,
+        mismatches: mismatch_count,
+        uncached_formulas,
+        compat_warnings,
+        max_abs_diff,
+        max_rel_diff,
+        worst_mismatch,
+        top_mismatches,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+/// Build visual CellHighlight map from `audit_file` findings for `photo --audit` / MCP `audit_overlay`.
+pub fn audit_highlights_for_file(
+    path: &Path,
+) -> Result<(BTreeMap<(String, u32, u32), CellHighlight>, AuditReport)> {
+    let report = audit_file(path)?;
+    let mut map = BTreeMap::new();
+    for issue in &report.issues {
+        if let Ok((r, c)) = crate::address::parse_a1_coords(&issue.cell) {
+            let hl = match issue.kind.as_str() {
+                "engine_compat_warning" => Some(CellHighlight::AuditCompat),
+                "hardcoded_override" => Some(CellHighlight::AuditOverride),
+                "stale_cache" | "missing_cache" => Some(CellHighlight::AuditStale),
+                _ => None,
+            };
+            if let Some(h) = hl {
+                map.entry((issue.sheet.clone(), r, c)).or_insert(h);
+            }
+        }
+    }
+    Ok((map, report))
+}
+
 pub fn diff_files(path_a: &Path, path_b: &Path) -> Result<DiffReport> {
     let t0 = Instant::now();
     let map_a = load_semantic_map(path_a)?;

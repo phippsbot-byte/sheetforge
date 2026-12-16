@@ -10,6 +10,9 @@ use crate::format::CellVisualStyle;
 pub enum CellHighlight {
     InputEdited,
     RecalcChanged,
+    AuditOverride,
+    AuditCompat,
+    AuditStale,
 }
 
 #[derive(Debug, Clone)]
@@ -378,6 +381,9 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
                 Some(cell) if cell.is_error => ("#fee2e2", true),
                 Some(cell) if cell.highlight == Some(CellHighlight::InputEdited) => ("#dcfce7", true),
                 Some(cell) if cell.highlight == Some(CellHighlight::RecalcChanged) => ("#fef9c3", true),
+                Some(cell) if cell.highlight == Some(CellHighlight::AuditOverride) => ("#ffedd5", true),
+                Some(cell) if cell.highlight == Some(CellHighlight::AuditCompat) => ("#f3e8ff", true),
+                Some(cell) if cell.highlight == Some(CellHighlight::AuditStale) => ("#dbeafe", true),
                 Some(cell) if cell.overflow_risk => ("#fef3c7", true),
                 _ if native_bg.is_some() => (native_bg.unwrap(), false),
                 _ if is_header_row => ("#eff6ff", false),
@@ -389,6 +395,23 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
                 r##"<rect x="{cx:.1}" y="{y:.1}" width="{span_w:.1}" height="{span_h:.1}" fill="{bg}" stroke="#e2e8f0" stroke-width="1"/>
 "##
             ));
+
+            // Crisp left accent stripe for audit overlays so findings stand out immediately
+            if let Some(hl) = cell.and_then(|cl| cl.highlight) {
+                let stripe = match hl {
+                    CellHighlight::AuditOverride => Some("#ea580c"),
+                    CellHighlight::AuditCompat => Some("#9333ea"),
+                    CellHighlight::AuditStale => Some("#2563eb"),
+                    CellHighlight::InputEdited => Some("#16a34a"),
+                    CellHighlight::RecalcChanged => Some("#ca8a04"),
+                };
+                if let Some(color) = stripe {
+                    svg.push_str(&format!(
+                        r##"<rect x="{cx:.1}" y="{y:.1}" width="3.5" height="{span_h:.1}" fill="{color}"/>
+"##
+                    ));
+                }
+            }
 
             if let Some(cell) = cell {
                 // Collect native workbook borders to draw in a dedicated top pass (never covered by adjacent cell fills)

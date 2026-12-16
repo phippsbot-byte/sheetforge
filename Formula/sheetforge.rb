@@ -1,7 +1,7 @@
 class Sheetforge < Formula
   desc "Lossless, zero-LibreOffice spreadsheet engine, CLI, and MCP server for AI agents"
   homepage "https://github.com/phippsbot-byte/sheetforge"
-  version "0.8.1"
+  version "0.9.0"
   license any_of: ["MIT", "Apache-2.0"]
 
   on_macos do

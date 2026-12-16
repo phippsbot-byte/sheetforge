@@ -17,10 +17,11 @@ use clap::{Parser, Subcommand};
 
 use crate::address::parse_a1_coords;
 use crate::engine::{
-    CreateSpec, ScenarioSpec, audit_file, convert_file, create_from_spec, diff_files,
-    format_markdown_table, goalseek_file, inspect_file, load_edits_file, patch_file_with_options,
-    read_range, recalc_file, render_file_with_highlights, render_file_with_prefs, scenarios_file,
-    set_max_formulas_limit, whatif_file,
+    CreateSpec, ScenarioSpec, audit_file, audit_highlights_for_file, convert_file,
+    create_from_spec, diff_files, format_markdown_table, goalseek_file, inspect_file,
+    load_edits_file, patch_file_with_options, read_range, recalc_file,
+    render_file_with_highlights, render_file_with_prefs, scenarios_file, set_max_formulas_limit,
+    verify_file, whatif_file,
 };
 use crate::render::{CellHighlight, RenderPrefs};
 use crate::structural::{StructuralOp, StructuralReport, apply_structural_op};
@@ -167,6 +168,17 @@ enum Commands {
     /// Audit a workbook for formula errors, stale caches, hardcoded overrides, and ### overflow risks
     Audit { file: PathBuf },
 
+    /// Verify Sheetforge recalculation parity against Excel's existing cached values (SAFE / CAUTION / USE_NO_RECALC)
+    Verify {
+        file: PathBuf,
+        /// Numeric tolerance for absolute or relative match (default 1e-6)
+        #[arg(long, default_value_t = 1e-6)]
+        tol: f64,
+        /// Maximum number of worst mismatches to display (default 25)
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+    },
+
     /// Semantic cell-by-cell diff of values and formulas between two workbooks
     Diff {
         file_a: PathBuf,
@@ -194,6 +206,9 @@ enum Commands {
         /// Display formulas instead of calculated values
         #[arg(long)]
         show_formulas: bool,
+        /// Overlay audit findings directly onto cells (orange=hardcoded override, purple=engine compat warning, blue=stale cache, red=error)
+        #[arg(long)]
+        audit: bool,
         /// Chrome theme: navy, slate, emerald, crimson, modern, light, dark (env: SHEETFORGE_THEME)
         #[arg(long)]
         theme: Option<String>,
@@ -711,6 +726,43 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Verify { file, tol, limit } => {
+            let report = verify_file(&file, tol, limit)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Verify {} -> {} in {:.1} ms",
+                    report.path, report.verdict, report.elapsed_ms
+                );
+                println!(
+                    "  Formulas: {} total | {} compared | {} exact | {} within tol ({:.1e}) | {} mismatches | {} uncached | {} compat warnings",
+                    report.total_formulas,
+                    report.compared_formulas,
+                    report.exact_matches,
+                    report.within_tolerance,
+                    report.tolerance,
+                    report.mismatches,
+                    report.uncached_formulas,
+                    report.compat_warnings
+                );
+                println!(
+                    "  Max delta: abs={:.4e} | rel={:.4e}",
+                    report.max_abs_diff, report.max_rel_diff
+                );
+                println!("  Verdict: {}", report.recommendation);
+                for m in &report.top_mismatches {
+                    let delta = match (m.abs_diff, m.rel_diff) {
+                        (Some(a), Some(r)) => format!(" (abs={a:.4e}, rel={r:.4e})"),
+                        _ => String::new(),
+                    };
+                    println!(
+                        "  [{}] {}!{}: excel='{}' vs sheetforge='{}'{} | {}",
+                        m.kind, m.sheet, m.cell, m.excel_cached, m.sheetforge_eval, delta, m.formula
+                    );
+                }
+            }
+        }
         Commands::Diff {
             file_a,
             file_b,
@@ -787,11 +839,18 @@ fn main() -> Result<()> {
             output,
             all_sheets,
             show_formulas,
+            audit,
             theme,
             font,
             font_size,
         } => {
             let prefs = resolve_render_prefs(theme, font, font_size);
+            let audit_hl = if audit {
+                Some(audit_highlights_for_file(&file)?)
+            } else {
+                None
+            };
+            let hl_ref = audit_hl.as_ref().map(|(m, _)| m);
             if all_sheets {
                 let info = inspect_file(&file)?;
                 let out_dir = output.unwrap_or_else(|| {
@@ -812,7 +871,7 @@ fn main() -> Result<()> {
                         .map(|ch| if ch.is_alphanumeric() || ch == '-' || ch == '_' { ch } else { '_' })
                         .collect();
                     let dest = out_dir.join(format!("{stem}.{safe_name}.png"));
-                    let r = render_file_with_prefs(&file, Some(&s.name), &dest, show_formulas, None, prefs.clone())?;
+                    let r = render_file_with_prefs(&file, Some(&s.name), &dest, show_formulas, hl_ref, prefs.clone())?;
                     reports.push(r);
                 }
                 if cli.json {
@@ -839,7 +898,7 @@ fn main() -> Result<()> {
                     let parent = file.parent().unwrap_or_else(|| std::path::Path::new("."));
                     parent.join(format!("{stem}.photo.png"))
                 });
-                let report = render_file_with_prefs(&file, range.as_deref(), &dest, show_formulas, None, prefs)?;
+                let report = render_file_with_prefs(&file, range.as_deref(), &dest, show_formulas, hl_ref, prefs)?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&report)?);
                 } else {

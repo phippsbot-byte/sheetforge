@@ -6,9 +6,10 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use crate::engine::{
-    CreateSpec, ScenarioSpec, audit_file, convert_file, create_from_spec, diff_files,
-    goalseek_file, inspect_file, patch_file_with_options, photo_png_bytes_with_prefs, read_range,
-    recalc_file, render_file_with_prefs, scenarios_file, set_max_formulas_limit, whatif_file,
+    CreateSpec, ScenarioSpec, audit_file, audit_highlights_for_file, convert_file,
+    create_from_spec, diff_files, goalseek_file, inspect_file, patch_file_with_options,
+    photo_png_bytes_with_prefs, read_range, recalc_file, render_file_with_prefs, scenarios_file,
+    set_max_formulas_limit, verify_file, whatif_file,
 };
 use crate::render::RenderPrefs;
 use crate::structural::{StructuralOp, apply_structural_op};
@@ -199,6 +200,7 @@ fn tool_definitions() -> Value {
                     "path": { "type": "string" },
                     "range": { "type": "string", "description": "Optional sheet or range like 'Model!A1:F20'" },
                     "show_formulas": { "type": "boolean", "default": false },
+                    "audit_overlay": { "type": "boolean", "default": false, "description": "Overlay audit findings directly onto cells (orange=hardcoded override, purple=engine compat warning, blue=stale cache, red=error)" },
                     "output": { "type": "string", "description": "Optional .png path to also save on disk" },
                     "theme": { "type": "string", "description": "Optional chrome theme: navy, slate, emerald, crimson, modern, light, dark" },
                     "font": { "type": "string", "description": "Optional preferred font family (e.g. 'Aptos', 'Calibri', 'Helvetica Neue', 'Arial')" },
@@ -333,6 +335,34 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["path", "cell"]
             }
+        },
+        {
+            "name": "sheet_verify",
+            "description": "Verify Sheetforge recalculation parity against Excel's existing saved cached values. Returns SAFE, CAUTION, or USE_NO_RECALC along with exact match count, mismatch count, worst delta, and top offending formulas.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "tolerance": { "type": "number", "default": 1e-6 },
+                    "limit": { "type": "integer", "default": 25 },
+                    "max_formulas": { "type": "integer" }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "sheet_apply_theme",
+            "description": "Losslessly embed/replace xl/theme/theme1.xml in an existing .xlsx/.xlsm workbook using a built-in preset or any Office .thmx file (defaults to saved user config).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "theme": { "type": "string", "description": "Optional theme name or path to .thmx file (defaults to user config)" },
+                    "output": { "type": "string" },
+                    "in_place": { "type": "boolean", "default": false }
+                },
+                "required": ["path"]
+            }
         }
     ])
 }
@@ -364,9 +394,19 @@ fn dispatch_tool_content(name: &str, args: &Value) -> Result<Vec<Value>> {
             .get("show_formulas")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let audit_overlay = args
+            .get("audit_overlay")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let prefs = extract_render_prefs(args);
+        let audit_hl = if audit_overlay {
+            Some(audit_highlights_for_file(p)?)
+        } else {
+            None
+        };
+        let hl_ref = audit_hl.as_ref().map(|(m, _)| m);
         let (png_bytes, mut report) =
-            photo_png_bytes_with_prefs(p, range, show_formulas, None, prefs)?;
+            photo_png_bytes_with_prefs(p, range, show_formulas, hl_ref, prefs)?;
         if let Some(out_str) = args.get("output").and_then(|v| v.as_str()) {
             std::fs::write(out_str, &png_bytes)?;
             report.output_path = out_str.to_string();
@@ -555,6 +595,38 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             let dir = TraceDirection::parse(dir_str)?;
             let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(6) as usize;
             Ok(serde_json::to_value(trace_cell(p, cell, dir, depth)?)?)
+        }
+        "sheet_verify" => {
+            let p = Path::new(req_str(args, "path")?);
+            let tol = args.get("tolerance").and_then(|v| v.as_f64()).unwrap_or(1e-6);
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
+            Ok(serde_json::to_value(verify_file(p, tol, limit)?)?)
+        }
+        "sheet_apply_theme" => {
+            let p = Path::new(req_str(args, "path")?);
+            let theme_arg = args.get("theme").and_then(|v| v.as_str()).map(String::from);
+            let (eff_theme, _, _) = crate::theme::effective_prefs(theme_arg, None, None);
+            let bytes = std::fs::read(p)?;
+            let (out_bytes, theme_name) =
+                crate::style_writer::apply_theme_to_existing_xlsx(&bytes, eff_theme.as_deref())?;
+            let in_place = args.get("in_place").and_then(|v| v.as_bool()).unwrap_or(false);
+            let dest = if in_place {
+                p.to_path_buf()
+            } else if let Some(out) = args.get("output").and_then(|v| v.as_str()) {
+                Path::new(out).to_path_buf()
+            } else {
+                let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("workbook");
+                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("xlsx");
+                p.parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(format!("{stem}.themed.{ext}"))
+            };
+            std::fs::write(&dest, &out_bytes)?;
+            Ok(json!({
+                "input_path": p.display().to_string(),
+                "output_path": dest.display().to_string(),
+                "theme_applied": theme_name
+            }))
         }
         other => anyhow::bail!("unknown tool '{other}'"),
     }

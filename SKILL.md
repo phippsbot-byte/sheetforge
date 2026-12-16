@@ -1,7 +1,7 @@
 ---
 name: sheetforge
 description: Use when editing, auditing, or building Excel workbooks.
-version: 0.8.0
+version: 0.9.0
 author: Phipps / Bolt
 license: MIT OR Apache-2.0
 metadata:
@@ -43,7 +43,9 @@ Use `sheetforge` (CLI or MCP `sheet_*` tools) instead of `openpyxl` or LibreOffi
   - Root solve: `sheetforge goalseek --target Model!F5=0 --vary Assumptions!B2 --apply out.xlsx`.
 - **Trace formula lineage across sheets:** `sheetforge trace model.xlsx "'DCF Valuation'!B25" --direction both --depth 4` (MCP `sheet_trace`) — unwinds cross-sheet precedents to root hardcoded assumptions (with row labels) and downstream dependents in milliseconds.
 - **Create board-ready themed workbooks:** `sheetforge create spec.json -o out.xlsx --theme emerald --font "Georgia" --font-size 12` emits real `xl/theme/theme1.xml` + `xl/styles.xml`. Themes: `navy` (default), `slate`/`wallstreet`, `emerald`, `crimson`, `monochrome`, `modern`/`aptos`. Supports `merges`, `banner`/`subtitle`/`section`/`subtotal_currency`/`total_currency`/`highlight_currency`/`input_currency` styles, `freeze_row`, `row_heights`, and `auto_width`.
-- **Native Office `.thmx` themes & persistent defaults:** `sheetforge config --set-theme /path/to/Company.thmx --set-font Calibri --set-font-size 11` stores your default theme/typography in `~/.config/sheetforge/config.toml` (auto-applied to `create`, `photo`, `render`, and MCP `sheet_create`/`sheet_photo`/`sheet_render`). `create` embeds the `.thmx` `theme1.xml` verbatim and derives matching `xl/styles.xml`. Use `sheetforge apply-theme file.xlsx --theme Company.thmx -o out.xlsx` to re-theme existing workbooks losslessly.
+- **1-second trust gate (`sheetforge verify` / `sheet_verify`):** Always run `verify` before running full `recalc` on an unfamiliar external model — returns `SAFE` / `CAUTION` / `USE_NO_RECALC` with exact parity stats against Excel's cached values.
+- **Visual audit overlay:** `sheetforge photo model.xlsx --audit` (or MCP `sheet_photo` with `audit_overlay: true`) highlights formula errors (red), hardcoded overrides (orange), `engine_compat_warning` cells (purple), and stale caches (blue) directly on the PNG.
+- **Native Office `.thmx` themes & persistent defaults:** `sheetforge config --set-theme /path/to/Company.thmx --set-font Calibri --set-font-size 11` stores your default theme/typography in `~/.config/sheetforge/config.toml` (auto-applied to `create`, `photo`, `render`, and MCP `sheet_create`/`sheet_photo`/`sheet_render`). `create` embeds the `.thmx` `theme1.xml` verbatim and derives matching `xl/styles.xml`. Use `sheetforge apply-theme file.xlsx --theme Company.thmx -o out.xlsx` (or MCP `sheet_apply_theme`) to re-theme existing workbooks losslessly.
 
 ## Pitfalls
 
