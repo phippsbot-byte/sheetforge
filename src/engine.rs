@@ -487,27 +487,54 @@ pub fn read_range(
     })
 }
 
-fn snapshot_workbook_values(wb: &Workbook) -> BTreeMap<(String, u32, u32), (String, Option<String>)> {
+fn snapshot_sparse_cells(
+    wb: &Workbook,
+    coords: &BTreeSet<(String, u32, u32)>,
+) -> BTreeMap<(String, u32, u32), (String, Option<String>)> {
     let mut map = BTreeMap::new();
-    for sheet in wb.sheet_names() {
-        let Some((max_r, max_c)) = wb.sheet_dimensions(&sheet) else {
-            continue;
-        };
-        // Bound scan safely for huge sparse sheets
-        let r_lim = max_r.min(20_000);
-        let c_lim = max_c.min(500);
-        for r in 1..=r_lim {
-            for c in 1..=c_lim {
-                let v = wb.get_value(&sheet, r, c);
-                let f = wb.get_formula(&sheet, r, c);
-                let val_str = v.as_ref().map(format_literal).unwrap_or_default();
-                if !val_str.is_empty() || f.is_some() {
-                    map.insert((sheet.clone(), r, c), (val_str, f));
-                }
-            }
+    for (sheet, r, c) in coords {
+        let v = wb.get_value(sheet, *r, *c);
+        let f = wb.get_formula(sheet, *r, *c);
+        let val_str = v.as_ref().map(format_literal).unwrap_or_default();
+        if !val_str.is_empty() || f.is_some() {
+            map.insert((sheet.clone(), *r, *c), (val_str, f));
         }
     }
     map
+}
+
+pub fn load_edits_file(path: &Path) -> Result<Vec<String>> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read edits file '{}'", path.display()))?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .with_context(|| format!("invalid JSON in edits file '{}'", path.display()))?;
+    match val {
+        serde_json::Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("edits JSON array elements must be strings"))?;
+                out.push(s.to_string());
+            }
+            Ok(out)
+        }
+        serde_json::Value::Object(map) => {
+            let mut out = Vec::with_capacity(map.len());
+            for (k, v) in map {
+                let rhs = match v {
+                    serde_json::Value::Null => "clear".to_string(),
+                    serde_json::Value::Bool(b) => if b { "true" } else { "false" }.to_string(),
+                    serde_json::Value::Number(n) => n.to_string(),
+                    serde_json::Value::String(s) => s,
+                    other => other.to_string(),
+                };
+                out.push(format!("{k}={rhs}"));
+            }
+            Ok(out)
+        }
+        _ => bail!("edits file must be a JSON array of 'Sheet!A1=val' strings or a JSON object map"),
+    }
 }
 
 pub fn patch_file(
@@ -525,24 +552,29 @@ pub fn patch_file(
         );
     }
     if edit_specs.is_empty() {
-        bail!("no edits supplied (pass one or more --set Sheet!A1=value)");
+        bail!("no edits supplied (pass one or more --set Sheet!A1=value or --edits-file)");
     }
 
     let orig_bytes = std::fs::read(path)
         .with_context(|| format!("failed to read '{}'", path.display()))?;
 
-    // Baseline evaluation so we can produce an exact blast-radius diff
-    let mut before_wb = Workbook::open_preserving(orig_bytes.clone(), XlsxRecalculateOptions::workbook())
+    // Build sparse set of occupied coordinates directly from XML (avoids O(max_r * max_c) dense scans)
+    let xml_meta = parse_all_sheets_xml_meta(&orig_bytes).unwrap_or_default();
+    let mut tracked_coords: BTreeSet<(String, u32, u32)> = BTreeSet::new();
+    for (sheet_name, info) in &xml_meta {
+        for &(r, c) in info.cells.keys() {
+            tracked_coords.insert((sheet_name.clone(), r, c));
+        }
+    }
+
+    // Open workbook ONCE in source-preserving mode
+    let mut wb = Workbook::open_preserving(orig_bytes.clone(), XlsxRecalculateOptions::workbook())
         .map_err(|e| anyhow::anyhow!("failed to open workbook in source-preserving mode: {e}"))?;
-    let default_sheet = before_wb
+    let default_sheet = wb
         .sheet_names()
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("workbook has no sheets"))?;
-    before_wb
-        .evaluate_all()
-        .map_err(|e| anyhow::anyhow!("baseline evaluation failed: {e}"))?;
-    let before_snap = snapshot_workbook_values(&before_wb);
 
     let mut value_edits: Vec<XlsxCellEdit> = Vec::new();
     let mut formula_edits: Vec<(String, u32, u32, String)> = Vec::new();
@@ -552,6 +584,7 @@ pub fn patch_file(
         let (sheet_opt, row, col, parsed) = parse_edit_spec(spec)?;
         let sheet = sheet_opt.unwrap_or_else(|| default_sheet.clone());
         input_coords.insert((sheet.clone(), row, col));
+        tracked_coords.insert((sheet.clone(), row, col));
         match parsed {
             ParsedEditValue::Value(content) => value_edits.push(XlsxCellEdit {
                 sheet,
@@ -563,46 +596,52 @@ pub fn patch_file(
         }
     }
 
-    // Step 1: Surgically inject any formula edits directly into worksheet XML (byte-preserving)
-    let working_bytes = if formula_edits.is_empty() {
-        orig_bytes.clone()
+    // Snapshot baseline values BEFORE applying edits (using loaded cached values — avoids double full recalc!)
+    let before_snap = snapshot_sparse_cells(&wb, &tracked_coords);
+
+    let (after_snap, recalc_res) = if formula_edits.is_empty() {
+        // FAST PATH: single workbook instance, zero second ZIP parse or Arrow reload!
+        wb.apply_preserving_edits(&value_edits)
+            .map_err(|e| anyhow::anyhow!("failed to apply cell edits: {e}"))?;
+        wb.evaluate_all()
+            .map_err(|e| anyhow::anyhow!("recalculation failed: {e}"))?;
+        let res = wb
+            .to_preserved_xlsx_bytes()
+            .map_err(|e| anyhow::anyhow!("failed to serialize preserved XLSX: {e}"))?;
+        let snap = snapshot_sparse_cells(&wb, &tracked_coords);
+        (snap, res)
     } else {
-        inject_formula_edits_lossless(&orig_bytes, &formula_edits)?
+        // FORMULA PATH: surgical XML formula injection + single recalc pass
+        drop(wb);
+        let working_bytes = inject_formula_edits_lossless(&orig_bytes, &formula_edits)?;
+        let mut after_wb = Workbook::open_preserving(working_bytes, XlsxRecalculateOptions::workbook())
+            .map_err(|e| anyhow::anyhow!("failed to open patched workbook for recalculation: {e}"))?;
+        if !value_edits.is_empty() {
+            after_wb
+                .apply_preserving_edits(&value_edits)
+                .map_err(|e| anyhow::anyhow!("failed to apply cell edits: {e}"))?;
+        }
+        after_wb
+            .evaluate_all()
+            .map_err(|e| anyhow::anyhow!("recalculation failed: {e}"))?;
+        let res = after_wb
+            .to_preserved_xlsx_bytes()
+            .map_err(|e| anyhow::anyhow!("failed to serialize preserved XLSX: {e}"))?;
+        let snap = snapshot_sparse_cells(&after_wb, &tracked_coords);
+        (snap, res)
     };
 
-    // Step 2: Apply value edits + full recalculation via Formualizer's source-preserving path
-    let mut after_wb = Workbook::open_preserving(working_bytes, XlsxRecalculateOptions::workbook())
-        .map_err(|e| anyhow::anyhow!("failed to open patched workbook for recalculation: {e}"))?;
-    if !value_edits.is_empty() {
-        after_wb
-            .apply_preserving_edits(&value_edits)
-            .map_err(|e| anyhow::anyhow!("failed to apply cell edits: {e}"))?;
-    }
-    after_wb
-        .evaluate_all()
-        .map_err(|e| anyhow::anyhow!("recalculation failed: {e}"))?;
-    let recalc_res = after_wb
-        .to_preserved_xlsx_bytes()
-        .map_err(|e| anyhow::anyhow!("failed to serialize preserved XLSX: {e}"))?;
-
-    let after_snap = snapshot_workbook_values(&after_wb);
-
-    // Compute exact blast-radius diff
-    let mut all_keys: BTreeSet<(String, u32, u32)> = BTreeSet::new();
-    all_keys.extend(before_snap.keys().cloned());
-    all_keys.extend(after_snap.keys().cloned());
-    all_keys.extend(input_coords.iter().cloned());
-
+    // Compute exact blast-radius diff across tracked sparse cells
     let mut deltas = Vec::new();
     let mut new_errors = Vec::new();
 
-    for key in all_keys {
+    for key in &tracked_coords {
         let (b_val, b_f) = before_snap
-            .get(&key)
+            .get(key)
             .cloned()
             .unwrap_or_else(|| (String::new(), None));
         let (a_val, a_f) = after_snap
-            .get(&key)
+            .get(key)
             .cloned()
             .unwrap_or_else(|| (String::new(), None));
 
@@ -616,7 +655,7 @@ pub fn patch_file(
                 cell: a1,
                 before: b_val,
                 after: a_val,
-                is_input: input_coords.contains(&key),
+                is_input: input_coords.contains(key),
                 formula: a_f,
             });
         }
@@ -716,92 +755,87 @@ pub fn audit_file(path: &Path) -> Result<AuditReport> {
     let mut overflow_risk_count = 0usize;
 
     for sheet in wb.sheet_names() {
-        let Some((max_r, max_c)) = wb.sheet_dimensions(&sheet) else {
+        let Some(xml_info) = xml_sheets.get(&sheet) else {
             continue;
         };
-        let xml_info = xml_sheets.get(&sheet);
         let mut formula_rows_by_col: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         let mut numeric_rows_by_col: BTreeMap<u32, Vec<(u32, String)>> = BTreeMap::new();
 
-        for r in 1..=max_r.min(20_000) {
-            for c in 1..=max_c.min(500) {
-                let val = wb.get_value(&sheet, r, c);
-                let val_str = val.as_ref().map(format_literal).unwrap_or_default();
-                let formula = wb.get_formula(&sheet, r, c);
-                let a1 = format_a1(r, c);
+        for (&(r, c), meta) in &xml_info.cells {
+            let val = wb.get_value(&sheet, r, c);
+            let val_str = val.as_ref().map(format_literal).unwrap_or_default();
+            let formula = wb.get_formula(&sheet, r, c);
+            let a1 = format_a1(r, c);
 
-                // 1. Excel error scan
-                if is_error_str(&val_str) {
-                    error_count += 1;
+            // 1. Excel error scan
+            if is_error_str(&val_str) {
+                error_count += 1;
+                issues.push(AuditIssue {
+                    severity: "error".into(),
+                    kind: "formula_error".into(),
+                    sheet: sheet.clone(),
+                    cell: a1.clone(),
+                    message: match &formula {
+                        Some(f) => format!("evaluates to {val_str} (formula: {f})"),
+                        None => format!("cell holds error {val_str}"),
+                    },
+                });
+            }
+
+            // 2. Stale / missing cached value detection
+            if let Some(ref f) = formula {
+                total_formulas += 1;
+                formula_rows_by_col.entry(c).or_default().push(r);
+
+                let cached = meta.cached_value.as_deref().unwrap_or("");
+                if cached.is_empty() && !val_str.is_empty() {
+                    stale_cache_count += 1;
                     issues.push(AuditIssue {
-                        severity: "error".into(),
-                        kind: "formula_error".into(),
+                        severity: "warning".into(),
+                        kind: "missing_cache".into(),
                         sheet: sheet.clone(),
                         cell: a1.clone(),
-                        message: match &formula {
-                            Some(f) => format!("evaluates to {val_str} (formula: {f})"),
-                            None => format!("cell holds error {val_str}"),
-                        },
+                        message: format!(
+                            "formula {f} has NO cached value on disk (recalculated: {val_str}); run `sheetforge recalc`"
+                        ),
+                    });
+                } else if !values_equivalent(cached, &val_str) {
+                    stale_cache_count += 1;
+                    issues.push(AuditIssue {
+                        severity: "warning".into(),
+                        kind: "stale_cache".into(),
+                        sheet: sheet.clone(),
+                        cell: a1.clone(),
+                        message: format!(
+                            "stale cache on disk: stored '{cached}' != recalculated '{val_str}' (formula: {f})"
+                        ),
                     });
                 }
+            } else if matches!(val, Some(LiteralValue::Number(_) | LiteralValue::Int(_))) {
+                numeric_rows_by_col
+                    .entry(c)
+                    .or_default()
+                    .push((r, val_str.clone()));
+            }
 
-                // 2. Stale / missing cached value detection
-                if let Some(ref f) = formula {
-                    total_formulas += 1;
-                    formula_rows_by_col.entry(c).or_default().push(r);
-
-                    if let Some(meta) = xml_info.and_then(|x| x.cells.get(&(r, c))) {
-                        let cached = meta.cached_value.as_deref().unwrap_or("");
-                        if cached.is_empty() && !val_str.is_empty() {
-                            stale_cache_count += 1;
-                            issues.push(AuditIssue {
-                                severity: "warning".into(),
-                                kind: "missing_cache".into(),
-                                sheet: sheet.clone(),
-                                cell: a1.clone(),
-                                message: format!(
-                                    "formula {f} has NO cached value on disk (recalculated: {val_str}); run `sheetforge recalc`"
-                                ),
-                            });
-                        } else if !values_equivalent(cached, &val_str) {
-                            stale_cache_count += 1;
-                            issues.push(AuditIssue {
-                                severity: "warning".into(),
-                                kind: "stale_cache".into(),
-                                sheet: sheet.clone(),
-                                cell: a1.clone(),
-                                message: format!(
-                                    "stale cache on disk: stored '{cached}' != recalculated '{val_str}' (formula: {f})"
-                                ),
-                            });
-                        }
-                    }
-                } else if matches!(val, Some(LiteralValue::Number(_) | LiteralValue::Int(_))) {
-                    numeric_rows_by_col
-                        .entry(c)
-                        .or_default()
-                        .push((r, val_str.clone()));
-                }
-
-                // 3. Column-width overflow / ### truncation risk
-                if matches!(val, Some(LiteralValue::Number(_) | LiteralValue::Int(_)))
-                    && let Some(width) = xml_info.and_then(|x| x.col_widths.get(&c))
-                {
-                    let display_len = val_str.len() as f64;
-                    if display_len > *width + 0.5 {
-                        overflow_risk_count += 1;
-                        issues.push(AuditIssue {
-                            severity: "warning".into(),
-                            kind: "overflow_risk".into(),
-                            sheet: sheet.clone(),
-                            cell: a1,
-                            message: format!(
-                                "value '{val_str}' ({} chars) may render as ### in column width {:.1}",
-                                val_str.len(),
-                                width
-                            ),
-                        });
-                    }
+            // 3. Column-width overflow / ### truncation risk
+            if matches!(val, Some(LiteralValue::Number(_) | LiteralValue::Int(_)))
+                && let Some(width) = xml_info.col_widths.get(&c)
+            {
+                let display_len = val_str.len() as f64;
+                if display_len > *width + 0.5 {
+                    overflow_risk_count += 1;
+                    issues.push(AuditIssue {
+                        severity: "warning".into(),
+                        kind: "overflow_risk".into(),
+                        sheet: sheet.clone(),
+                        cell: a1,
+                        message: format!(
+                            "value '{val_str}' ({} chars) may render as ### in column width {:.1}",
+                            val_str.len(),
+                            width
+                        ),
+                    });
                 }
             }
         }

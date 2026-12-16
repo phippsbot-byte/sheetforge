@@ -2,31 +2,32 @@
 
 **Lossless, zero-LibreOffice spreadsheet engine, CLI, and MCP server built for AI agents.**
 
-Single 20 MB native Rust binary. No 1 GB LibreOffice container. No `openpyxl` corruption of charts, pivot tables, `<x14:dataValidations>`, styles, or VBA macros.
+Single 17 MB native Rust binary. No 1 GB LibreOffice container. No `openpyxl` corruption of charts, pivot tables, `<x14:dataValidations>`, styles, or VBA macros.
 
 ## Real Head-to-Head Benchmark (`bench/benchmark.py`)
 
-Measured on Apple M3 Ultra (`sheetforge v0.2.0` vs `openpyxl`):
+Measured on Apple M3 Ultra (`sheetforge v0.3.0` vs `openpyxl`):
 
 ### 1. Corporate Torture Workbook Survival
 Workbook with 16 ZIP parts: embedded `BarChart`, `<x14:dataValidations>`, hidden sheet, named ranges, `$#,##0;($#,##0)` custom number formats, and `xl/vbaProject.bin` VBA macros.
 
 | Tool | Time | Byte-Identical ZIP Parts | Charts | `x14` Validations | VBA Macros | Stale Caches After Edit |
 |---|---:|---:|:---:|:---:|:---:|---:|
-| `openpyxl` | 5.4 ms | 11 / 16 | ✅ | ❌ **Deleted** | ❌ **Deleted** | ❌ **21 stale** |
-| **`sheetforge patch`** | **10.0 ms** | **13 / 16** | ✅ | ✅ **Preserved** | ✅ **Preserved** | ✅ **0 stale** |
+| `openpyxl` | 5.3 ms | 11 / 16 | ✅ | ❌ **Deleted** | ❌ **Deleted** | ❌ **21 stale** |
+| **`sheetforge patch`** | **8.1 ms** | **13 / 16** | ✅ | ✅ **Preserved** | ✅ **Preserved** | ✅ **0 stale** |
 
-`sheetforge render` (with Excel `$#,##0` formatting, zero LibreOffice): **44.0 ms (2x PNG)** | **36.7 ms (Vector PDF)**
+`sheetforge render` (with Excel `$#,##0` formatting, zero LibreOffice): **34.4 ms (2x PNG)** | **31.5 ms (Vector PDF)**
 
 ### 2. 10,003-Formula Scale Benchmark
 
 | Operation | Latency | Notes |
 |---|---:|---|
-| `openpyxl` load + edit + save (**no recalc**) | 99.8 ms | Leaves stale caches on disk |
-| **`sheetforge patch` (full 10,003-formula recalc + lossless save)** | **75.6 ms** | Faster than `openpyxl` *while recalculating all 10k formulas* |
-| **`sheetforge audit` (verify all 10,003 formulas + caches)** | **40.4 ms** | Errors, stale caches, hardcoded overrides, `###` overflow |
-| **`sheetforge whatif` (10 scenarios on 10k-formula workbook)** | **28.9 ms** | In-memory sensitivity sweep |
-| **`sheetforge goalseek` (exact root solve on 10k-formula workbook)** | **29.0 ms** | Converged in 3 iterations |
+| `openpyxl` load + edit + save (**no recalc**) | 100.4 ms | Leaves stale caches on disk |
+| **`sheetforge patch` (full 10,003-formula recalc + lossless save)** | **59.7 ms** | **1.7x faster than `openpyxl`** *while recalculating all 10k formulas* |
+| **`sheetforge audit` (verify all 10,003 formulas + caches)** | **39.3 ms** | Errors, stale caches, hardcoded overrides, `###` overflow |
+| **`sheetforge whatif` (10 scenarios on 10k-formula workbook)** | **28.8 ms** | In-memory sensitivity sweep |
+| **`sheetforge goalseek` (exact root solve on 10k-formula workbook)** | **29.4 ms** | Converged in 3 iterations |
+| **`sheetforge insert-rows` / `insert-cols` (with formula shifting)** | **2.3–2.5 ms** | Rewrites same-sheet + cross-sheet refs & recalculates losslessly |
 
 ## Commands
 
@@ -37,11 +38,17 @@ sheetforge inspect model.xlsx
 # Read range as Markdown, CSV, or JSON (with optional --formulas)
 sheetforge read model.xlsx Model!A1:F20 --formulas
 
-# Lossless value & surgical formula patching + blast-radius diff + ZIP preservation receipt
+# Lossless value & surgical formula patching (+ JSON batch edits via --edits-file)
 sheetforge patch model.xlsx \
   --set Assumptions!B2=1800000 \
   --set 'Model!B8==AVERAGE(B2:E2)' \
   -o v2.xlsx
+
+# Lossless row/column insert & delete with automatic formula shifting across ALL sheets
+sheetforge insert-rows model.xlsx --sheet Model --at 4 --count 1 -o v2.xlsx
+sheetforge delete-rows model.xlsx --sheet Model --at 4 --count 1 -o v2.xlsx
+sheetforge insert-cols model.xlsx --sheet Model --at C --count 1 -o v2.xlsx
+sheetforge delete-cols model.xlsx --sheet Model --at C --count 1 -o v2.xlsx
 
 # Dry-run blast radius without writing to disk
 sheetforge patch model.xlsx --set Assumptions!B2=1800000 --dry-run
@@ -74,7 +81,7 @@ sheetforge convert legacy.xls -o modern.xlsx
 # Create a freshly recalculated workbook from JSON
 sheetforge create spec.json -o model.xlsx
 
-# Built-in stdio MCP server (11 tools for Claude Code, Codex, Cursor, Hermes)
+# Built-in stdio MCP server (12 tools for Claude Code, Codex, Cursor, Hermes)
 sheetforge mcp
 ```
 

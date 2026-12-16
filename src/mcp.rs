@@ -8,6 +8,7 @@ use crate::engine::{
     CreateSpec, audit_file, convert_file, create_from_spec, diff_files, goalseek_file,
     inspect_file, patch_file, read_range, recalc_file, render_file, whatif_file,
 };
+use crate::structural::{StructuralOp, apply_structural_op};
 
 pub fn run_mcp_server() -> Result<()> {
     let stdin = io::stdin();
@@ -255,6 +256,23 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["path", "target", "vary"]
             }
+        },
+        {
+            "name": "sheet_structural",
+            "description": "Losslessly insert or delete rows/columns in a worksheet while automatically shifting all cell coordinates, merges, dimensions, and formulas across ALL sheets (including cross-sheet refs) and recalculating cached values.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "sheet": { "type": "string" },
+                    "operation": { "type": "string", "enum": ["insert-rows", "delete-rows", "insert-cols", "delete-cols"] },
+                    "at": { "type": "integer", "description": "1-based row or column index where operation starts" },
+                    "count": { "type": "integer", "default": 1 },
+                    "output": { "type": "string" },
+                    "in_place": { "type": "boolean", "default": false }
+                },
+                "required": ["path", "sheet", "operation", "at"]
+            }
         }
     ])
 }
@@ -354,6 +372,28 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
                 .map(Path::new);
             Ok(serde_json::to_value(goalseek_file(
                 p, target, vary, tol, 64, apply,
+            )?)?)
+        }
+        "sheet_structural" => {
+            let p = Path::new(req_str(args, "path")?);
+            let sheet = req_str(args, "sheet")?;
+            let op_str = req_str(args, "operation")?;
+            let at = args
+                .get("at")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| anyhow::anyhow!("missing integer 'at'"))? as u32;
+            let count = args.get("count").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+            let op = match op_str {
+                "insert-rows" => StructuralOp::InsertRows { at, count },
+                "delete-rows" => StructuralOp::DeleteRows { at, count },
+                "insert-cols" => StructuralOp::InsertCols { at, count },
+                "delete-cols" => StructuralOp::DeleteCols { at, count },
+                other => anyhow::bail!("invalid operation '{other}'"),
+            };
+            let output = args.get("output").and_then(|v| v.as_str()).map(Path::new);
+            let in_place = args.get("in_place").and_then(|v| v.as_bool()).unwrap_or(false);
+            Ok(serde_json::to_value(apply_structural_op(
+                p, sheet, op, output, in_place,
             )?)?)
         }
         other => anyhow::bail!("unknown tool '{other}'"),

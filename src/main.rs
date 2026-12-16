@@ -3,6 +3,7 @@ mod engine;
 mod format;
 mod mcp;
 mod render;
+mod structural;
 mod xml_patch;
 
 use std::path::PathBuf;
@@ -12,8 +13,10 @@ use clap::{Parser, Subcommand};
 
 use crate::engine::{
     CreateSpec, audit_file, convert_file, create_from_spec, diff_files, format_markdown_table,
-    goalseek_file, inspect_file, patch_file, read_range, recalc_file, render_file, whatif_file,
+    goalseek_file, inspect_file, load_edits_file, patch_file, read_range, recalc_file,
+    render_file, whatif_file,
 };
+use crate::structural::{StructuralOp, StructuralReport, apply_structural_op};
 
 #[derive(Parser)]
 #[command(
@@ -51,8 +54,11 @@ enum Commands {
     Patch {
         file: PathBuf,
         /// Cell edit in the form Sheet!A1=value, Sheet!A1==SUM(B1:B5), or Sheet!A1=clear
-        #[arg(long = "set", required = true)]
+        #[arg(long = "set")]
         edits: Vec<String>,
+        /// Optional JSON file of edits (array of 'Sheet!A1=val' strings or {"Sheet!A1": val} object)
+        #[arg(long)]
+        edits_file: Option<PathBuf>,
         /// Destination file path (default: <stem>.patched.xlsx)
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -62,6 +68,70 @@ enum Commands {
         /// Compute full blast-radius diff without writing to disk
         #[arg(long)]
         dry_run: bool,
+    },
+
+    /// Losslessly insert rows and shift all coordinates + formulas across every sheet
+    InsertRows {
+        file: PathBuf,
+        #[arg(long)]
+        sheet: String,
+        /// 1-based row index to insert before
+        #[arg(long)]
+        at: u32,
+        #[arg(long, default_value_t = 1)]
+        count: u32,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        in_place: bool,
+    },
+
+    /// Losslessly delete rows and shift/invalidate formulas across every sheet
+    DeleteRows {
+        file: PathBuf,
+        #[arg(long)]
+        sheet: String,
+        /// 1-based starting row index to delete
+        #[arg(long)]
+        at: u32,
+        #[arg(long, default_value_t = 1)]
+        count: u32,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        in_place: bool,
+    },
+
+    /// Losslessly insert columns and shift all coordinates + formulas across every sheet
+    InsertCols {
+        file: PathBuf,
+        #[arg(long)]
+        sheet: String,
+        /// 1-based column index (or letter like C) to insert before
+        #[arg(long)]
+        at: String,
+        #[arg(long, default_value_t = 1)]
+        count: u32,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        in_place: bool,
+    },
+
+    /// Losslessly delete columns and shift/invalidate formulas across every sheet
+    DeleteCols {
+        file: PathBuf,
+        #[arg(long)]
+        sheet: String,
+        /// 1-based column index (or letter like C) to delete
+        #[arg(long)]
+        at: String,
+        #[arg(long, default_value_t = 1)]
+        count: u32,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        in_place: bool,
     },
 
     /// Losslessly recalculate all formulas and write fresh cached values to disk
@@ -251,11 +321,16 @@ fn main() -> Result<()> {
         }
         Commands::Patch {
             file,
-            edits,
+            mut edits,
+            edits_file,
             output,
             in_place,
             dry_run,
         } => {
+            if let Some(ref ef) = edits_file {
+                let mut from_file = load_edits_file(ef)?;
+                edits.append(&mut from_file);
+            }
             let report = patch_file(&file, &edits, output.as_deref(), in_place, dry_run)?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -307,6 +382,76 @@ fn main() -> Result<()> {
                     }
                 }
             }
+        }
+        Commands::InsertRows {
+            file,
+            sheet,
+            at,
+            count,
+            output,
+            in_place,
+        } => {
+            let report = apply_structural_op(
+                &file,
+                &sheet,
+                StructuralOp::InsertRows { at, count },
+                output.as_deref(),
+                in_place,
+            )?;
+            print_structural_report(&report, cli.json)?;
+        }
+        Commands::DeleteRows {
+            file,
+            sheet,
+            at,
+            count,
+            output,
+            in_place,
+        } => {
+            let report = apply_structural_op(
+                &file,
+                &sheet,
+                StructuralOp::DeleteRows { at, count },
+                output.as_deref(),
+                in_place,
+            )?;
+            print_structural_report(&report, cli.json)?;
+        }
+        Commands::InsertCols {
+            file,
+            sheet,
+            at,
+            count,
+            output,
+            in_place,
+        } => {
+            let col = parse_col_arg(&at)?;
+            let report = apply_structural_op(
+                &file,
+                &sheet,
+                StructuralOp::InsertCols { at: col, count },
+                output.as_deref(),
+                in_place,
+            )?;
+            print_structural_report(&report, cli.json)?;
+        }
+        Commands::DeleteCols {
+            file,
+            sheet,
+            at,
+            count,
+            output,
+            in_place,
+        } => {
+            let col = parse_col_arg(&at)?;
+            let report = apply_structural_op(
+                &file,
+                &sheet,
+                StructuralOp::DeleteCols { at: col, count },
+                output.as_deref(),
+                in_place,
+            )?;
+            print_structural_report(&report, cli.json)?;
         }
         Commands::Recalc {
             file,
@@ -482,5 +627,45 @@ fn main() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn parse_col_arg(s: &str) -> Result<u32> {
+    if let Ok(n) = s.trim().parse::<u32>() {
+        if n == 0 {
+            anyhow::bail!("column index must be >= 1");
+        }
+        return Ok(n);
+    }
+    address::letters_to_col(s.trim())
+}
+
+fn print_structural_report(report: &StructuralReport, json_mode: bool) -> Result<()> {
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(report)?);
+    } else {
+        println!(
+            "[{}] {} at {} (count {}) -> {} cell(s) shifted, {} formula(s) rewritten, {} recalculated in {:.1} ms -> {}",
+            report.operation,
+            report.sheet,
+            report.at,
+            report.count,
+            report.cells_shifted,
+            report.formulas_rewritten,
+            report.formula_cells_recalculated,
+            report.elapsed_ms,
+            report.output_path
+        );
+        println!(
+            "Preservation receipt: {}/{} ZIP parts byte-identical (modified: {})",
+            report.preservation.identical_parts,
+            report.preservation.total_parts,
+            if report.preservation.modified_parts.is_empty() {
+                "none".to_string()
+            } else {
+                report.preservation.modified_parts.join(", ")
+            }
+        );
+    }
     Ok(())
 }

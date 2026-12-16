@@ -268,6 +268,38 @@ pub fn render_grid_to_svg(grid: &RenderGrid) -> String {
     svg
 }
 
+fn load_fast_usvg_options() -> resvg::usvg::Options<'static> {
+    let mut opt = resvg::usvg::Options::default();
+    let db = opt.fontdb_mut();
+
+    // Fast path: load only core sans + mono system fonts (<1 ms vs ~50-100 ms full system scan)
+    let candidates = [
+        "/System/Library/Fonts/HelveticaNeue.ttc",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/System/Library/Fonts/Menlo.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    ];
+    let mut loaded = 0usize;
+    for path in candidates {
+        if Path::new(path).exists() && db.load_font_file(path).is_ok() {
+            loaded += 1;
+        }
+    }
+    if loaded == 0 {
+        db.load_system_fonts();
+    } else {
+        db.set_sans_serif_family("Helvetica Neue");
+        db.set_monospace_family("Menlo");
+    }
+    opt
+}
+
 pub fn write_render_output(grid: &RenderGrid, out_path: &Path) -> Result<String> {
     let svg = render_grid_to_svg(grid);
     let ext = out_path
@@ -283,8 +315,7 @@ pub fn write_render_output(grid: &RenderGrid, out_path: &Path) -> Result<String>
             Ok("svg".to_string())
         }
         "png" => {
-            let mut opt = resvg::usvg::Options::default();
-            opt.fontdb_mut().load_system_fonts();
+            let opt = load_fast_usvg_options();
             let tree = resvg::usvg::Tree::from_str(&svg, &opt)
                 .context("failed to parse generated SVG for PNG rasterization")?;
             let scale = 2.0_f32; // crisp 2x Retina PNG
@@ -304,8 +335,7 @@ pub fn write_render_output(grid: &RenderGrid, out_path: &Path) -> Result<String>
             Ok("png".to_string())
         }
         "pdf" => {
-            let mut opt = resvg::usvg::Options::default();
-            opt.fontdb_mut().load_system_fonts();
+            let opt = load_fast_usvg_options();
             let tree = resvg::usvg::Tree::from_str(&svg, &opt)
                 .context("failed to parse generated SVG for PDF export")?;
             let pdf_bytes = svg2pdf::to_pdf(

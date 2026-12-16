@@ -1,6 +1,6 @@
 [package]
 name = "sheetforge"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Lossless, zero-LibreOffice spreadsheet engine, CLI, and MCP server for AI agents"
 license = "MIT OR Apache-2.0"
@@ -23,6 +23,8 @@ svg2pdf = { version = "0.13", default-features = false, features = ["text"] }
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 
 [profile.release]
+opt-level = 3
 lto = "thin"
 codegen-units = 1
+panic = "abort"
 strip = true
