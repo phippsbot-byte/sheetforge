@@ -1,7 +1,7 @@
 ---
 name: sheetforge
 description: Use when editing, auditing, or building Excel workbooks.
-version: 0.10.0
+version: 0.11.0
 author: Phipps / Bolt
 license: MIT OR Apache-2.0
 metadata:
@@ -43,7 +43,8 @@ Use `sheetforge` (CLI or MCP `sheet_*` tools) instead of `openpyxl` or LibreOffi
   - Root solve: `sheetforge goalseek --target Model!F5=0 --vary Assumptions!B2 --apply out.xlsx`.
 - **Trace formula lineage across sheets:** `sheetforge trace model.xlsx "'DCF Valuation'!B25" --direction both --depth 4` (MCP `sheet_trace`) — unwinds cross-sheet precedents to root hardcoded assumptions (with row labels) and downstream dependents in milliseconds.
 - **Create board-ready themed workbooks:** `sheetforge create spec.json -o out.xlsx --theme emerald --font "Georgia" --font-size 12` emits real `xl/theme/theme1.xml` + `xl/styles.xml`. Themes: `navy` (default), `slate`/`wallstreet`, `emerald`, `crimson`, `monochrome`, `modern`/`aptos`. Supports `merges`, `banner`/`subtitle`/`section`/`subtotal_currency`/`total_currency`/`highlight_currency`/`input_currency` styles, `freeze_row`, `row_heights`, and `auto_width`.
-- **1-second trust gate (`sheetforge verify` / `sheet_verify`):** Always run `verify` before running full `recalc` on an unfamiliar external model — returns `SAFE` / `CAUTION` / `USE_NO_RECALC` with exact parity stats against Excel's cached values.
+- **1-second trust gate (`sheetforge verify` / `sheet_verify`):** Always run `verify` before running full `recalc` on an unfamiliar external model — compares against stored `<v>` caches (reporting the detected writer from `docProps/app.xml`, per-phase timings, and a `1e-6` relative-error floor) and returns `SAFE` / `CAUTION` / `USE_NO_RECALC`.
+- **Lenient mode & OOXML auto-heal (`--lenient`, `--max-work <N>`):** Automatically accepts `cm="1"` legacy array cells (with `XLDAPR` metadata), expands stale `<dimension>` bounds, and lowers `ROW(INDIRECT(a&":"&b))` to non-volatile `SEQUENCE(...)` in memory while preserving original `<f>` verbatim on disk. `inspect` and `audit` always open malformed files (duplicate `<row>`, unbalanced formulas) and report every defect in one pass with sheet, cell/row, count, UTF-8 char offset, quoted formula, and repair hint (`audit` exits non-zero); `--lenient` keeps the last duplicate row and preserves cached values on unparseable formulas.
 - **Visual audit overlay & multi-sheet PDF packs:** `sheetforge photo model.xlsx --audit` (or MCP `sheet_photo` with `audit_overlay: true`) highlights formula errors (red), hardcoded overrides (orange), and stale caches (blue) directly on the PNG. Export every sheet into one multi-page vector PDF board pack with `sheetforge render model.xlsx --all -o deck.pdf` (or MCP `sheet_render` with `all_sheets: true`).
 - **Native Office `.thmx` themes & persistent defaults:** `sheetforge config --set-theme /path/to/Company.thmx --set-font Calibri --set-font-size 11` stores your default theme/typography in `~/.config/sheetforge/config.toml` (auto-applied to `create`, `photo`, `render`, and MCP `sheet_create`/`sheet_photo`/`sheet_render`). `create` embeds the `.thmx` `theme1.xml` verbatim and derives matching `xl/styles.xml`. Use `sheetforge apply-theme file.xlsx --theme Company.thmx -o out.xlsx` (or MCP `sheet_apply_theme`) to re-theme existing workbooks losslessly.
 

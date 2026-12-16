@@ -256,7 +256,7 @@ fn read_zip_string(archive: &mut ZipArchive<Cursor<&[u8]>>, path: &str) -> Resul
     Ok(s)
 }
 
-fn map_sheet_names_to_paths(
+pub(crate) fn map_sheet_names_to_paths(
     archive: &mut ZipArchive<Cursor<&[u8]>>,
 ) -> Result<BTreeMap<String, String>> {
     let mut result = BTreeMap::new();

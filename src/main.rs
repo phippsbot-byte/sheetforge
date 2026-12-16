@@ -3,6 +3,7 @@ mod engine;
 mod engine_ext;
 mod format;
 mod mcp;
+mod ooxml_sanitize;
 mod render;
 mod structural;
 mod style_writer;
@@ -22,7 +23,8 @@ use crate::engine::{
     create_from_spec, diff_files, format_markdown_table, goalseek_file, inspect_file,
     load_edits_file, patch_file_with_options, read_range, recalc_file,
     render_all_sheets_pdf_with_prefs, render_file_with_highlights, render_file_with_prefs,
-    scenarios_file, set_max_formulas_limit, verify_file, whatif_file,
+    scenarios_file, set_lenient_mode, set_max_formulas_limit, set_max_work_limit, verify_file,
+    whatif_file,
 };
 use crate::render::{CellHighlight, RenderPrefs};
 use crate::structural::{StructuralOp, StructuralReport, apply_structural_op};
@@ -42,6 +44,14 @@ struct Cli {
     /// Override maximum formula cell limit (default 2,000,000; or env SHEETFORGE_MAX_FORMULAS)
     #[arg(long, global = true)]
     max_formulas: Option<usize>,
+
+    /// Override maximum affected-dependency work-unit limit (default 2,000,000,000; or env SHEETFORGE_MAX_WORK)
+    #[arg(long, global = true)]
+    max_work: Option<u64>,
+
+    /// Lenient mode for malformed workbooks: keep last occurrence of duplicate rows and preserve cached values on unparseable formulas (or env SHEETFORGE_LENIENT=1)
+    #[arg(long, global = true)]
+    lenient: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -366,6 +376,12 @@ fn main() -> Result<()> {
     if let Some(limit) = cli.max_formulas {
         set_max_formulas_limit(limit);
     }
+    if let Some(work) = cli.max_work {
+        set_max_work_limit(work);
+    }
+    if cli.lenient {
+        set_lenient_mode(true);
+    }
 
     match cli.command {
         Commands::Inspect { file } => {
@@ -378,6 +394,9 @@ fn main() -> Result<()> {
                     report.path, report.format, report.size_bytes, report.elapsed_ms
                 );
                 println!("SHA-256: {}", report.sha256);
+                if let Some(ref writer) = report.stored_by {
+                    println!("Stored by: {writer}");
+                }
                 if let Some(pkg) = &report.package {
                     println!(
                         "Package: {} ZIP parts | charts: {} | pivots: {} | tables: {} | validations: {} | comments: {} | extLinks: {} | macros: {}",
@@ -434,6 +453,36 @@ fn main() -> Result<()> {
                     );
                     if !s.header_preview.is_empty() {
                         println!("    headers: {}", s.header_preview.join(" | "));
+                    }
+                }
+                if !report.auto_heals.is_empty() {
+                    println!("Auto-normalized OOXML quirks ({}):", report.auto_heals.len());
+                    for h in &report.auto_heals {
+                        println!("  [AUTO-HEAL] {} ({}): {}", h.sheet, h.kind, h.detail);
+                    }
+                }
+                if !report.preflight_defects.is_empty() {
+                    println!("OOXML / formula defects ({}):", report.preflight_defects.len());
+                    for d in &report.preflight_defects {
+                        let off = d
+                            .char_offset
+                            .map(|o| format!(" [char offset {o}]"))
+                            .unwrap_or_default();
+                        println!(
+                            "  [{}] {} {} ({} occurrence(s)): {}{}",
+                            d.severity.to_uppercase(),
+                            d.sheet,
+                            d.location,
+                            d.count,
+                            d.message,
+                            off
+                        );
+                        if let Some(ref f) = d.formula {
+                            println!("    formula: \"{f}\"");
+                        }
+                        if let Some(ref sug) = d.suggestion {
+                            println!("    fix: {sug}");
+                        }
                     }
                 }
             }
@@ -700,6 +749,22 @@ fn main() -> Result<()> {
                     report.output_path
                 );
                 println!(
+                    "Phases: preflight {:.1} ms | graph build {:.1} ms | first eval {:.1} ms | serialize {:.1} ms",
+                    report.timings.preflight_ms,
+                    report.timings.graph_build_ms,
+                    report.timings.first_eval_ms,
+                    report.timings.serialize_ms
+                );
+                for h in &report.auto_heals {
+                    println!("Auto-healed [{}] {}: {}", h.kind, h.sheet, h.detail);
+                }
+                for d in &report.lenient_defects_bypassed {
+                    println!(
+                        "Lenient bypass [{}] {} {} ({} occurrence(s)): {}",
+                        d.kind, d.sheet, d.location, d.count, d.message
+                    );
+                }
+                println!(
                     "Preservation receipt: {}/{} ZIP parts byte-identical",
                     report.preservation.identical_parts, report.preservation.total_parts
                 );
@@ -732,6 +797,9 @@ fn main() -> Result<()> {
                     );
                 }
             }
+            if report.error_count > 0 {
+                std::process::exit(1);
+            }
         }
         Commands::Verify { file, tol, limit } => {
             let report = verify_file(&file, tol, limit)?;
@@ -742,8 +810,19 @@ fn main() -> Result<()> {
                     "Verify {} -> {} in {:.1} ms",
                     report.path, report.verdict, report.elapsed_ms
                 );
+                if let Some(ref writer) = report.stored_by {
+                    println!("  Stored by: {writer}");
+                }
                 println!(
-                    "  Formulas: {} total | {} compared | {} exact | {} within tol ({:.1e}) | {} mismatches | {} uncached | {} compat warnings",
+                    "  Phases: preflight {:.1} ms | xml meta {:.1} ms | graph build {:.1} ms | first eval {:.1} ms | cache compare {:.1} ms",
+                    report.timings.preflight_ms,
+                    report.timings.xml_meta_ms,
+                    report.timings.graph_build_ms,
+                    report.timings.first_eval_ms,
+                    report.timings.cache_compare_ms
+                );
+                println!(
+                    "  Formulas: {} total | {} compared | {} exact | {} within tol ({:.1e}) | {} mismatches | {} uncached | {} excluded (unparseable)",
                     report.total_formulas,
                     report.compared_formulas,
                     report.exact_matches,
@@ -751,20 +830,24 @@ fn main() -> Result<()> {
                     report.tolerance,
                     report.mismatches,
                     report.uncached_formulas,
-                    report.compat_warnings
+                    report.excluded_unparseable_formulas
                 );
                 println!(
-                    "  Max delta: abs={:.4e} | rel={:.4e}",
-                    report.max_abs_diff, report.max_rel_diff
+                    "  Max delta: abs={:.4e} | rel={:.4e} (for |val| >= {:.1e})",
+                    report.max_abs_diff, report.max_rel_diff, report.rel_diff_floor
                 );
                 println!("  Verdict: {}", report.recommendation);
+                for h in &report.auto_heals {
+                    println!("  [AUTO-HEAL] {} ({}): {}", h.sheet, h.kind, h.detail);
+                }
                 for m in &report.top_mismatches {
                     let delta = match (m.abs_diff, m.rel_diff) {
                         (Some(a), Some(r)) => format!(" (abs={a:.4e}, rel={r:.4e})"),
+                        (Some(a), None) => format!(" (abs={a:.4e})"),
                         _ => String::new(),
                     };
                     println!(
-                        "  [{}] {}!{}: excel='{}' vs sheetforge='{}'{} | {}",
+                        "  [{}] {}!{}: stored='{}' vs sheetforge='{}'{} | {}",
                         m.kind, m.sheet, m.cell, m.excel_cached, m.sheetforge_eval, delta, m.formula
                     );
                 }

@@ -340,14 +340,16 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sheet_verify",
-            "description": "Verify Sheetforge recalculation parity against Excel's existing saved cached values. Returns SAFE, CAUTION, or USE_NO_RECALC along with exact match count, mismatch count, worst delta, and top offending formulas.",
+            "description": "Verify Sheetforge recalculation parity against the workbook's stored cached values. Returns SAFE, CAUTION, or USE_NO_RECALC along with exact match count, mismatch count, worst delta, stored writer, phase timings, and top offending formulas.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
                     "tolerance": { "type": "number", "default": 1e-6 },
                     "limit": { "type": "integer", "default": 25 },
-                    "max_formulas": { "type": "integer" }
+                    "max_formulas": { "type": "integer" },
+                    "max_work": { "type": "integer" },
+                    "lenient": { "type": "boolean", "default": false }
                 },
                 "required": ["path"]
             }
@@ -438,6 +440,14 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
     if let Some(limit) = args.get("max_formulas").and_then(|v| v.as_u64()) {
         set_max_formulas_limit(limit as usize);
     }
+    if let Some(work) = args.get("max_work").and_then(|v| v.as_u64()) {
+        crate::engine::set_max_work_limit(work);
+    }
+    let lenient = args
+        .get("lenient")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    crate::engine::set_lenient_mode(lenient);
     match name {
         "sheet_inspect" => {
             let p = Path::new(req_str(args, "path")?);

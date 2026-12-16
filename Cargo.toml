@@ -1,6 +1,6 @@
 [package]
 name = "sheetforge"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 description = "Lossless, zero-LibreOffice spreadsheet engine, CLI, and MCP server for AI agents"
 license = "MIT OR Apache-2.0"
@@ -32,6 +32,12 @@ zip = { version = "2.2", default-features = false, features = ["deflate"] }
 [profile.release]
 opt-level = 3
 lto = "thin"
-codegen-units = 1
+codegen-units = 4
 panic = "abort"
 strip = true
+
+# Fast-linking profile for 1-core / memory-constrained machines (builds in <2 min)
+[profile.dist-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
