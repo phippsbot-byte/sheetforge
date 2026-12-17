@@ -157,7 +157,9 @@ fn open_preserving_with_preflight(
     if detach_for_read_only {
         wb.detach_preserving();
     }
-    crate::engine_ext::install_excel_extensions_if_needed(preflight.needs_array_row_col_ext);
+    // Built-in Formualizer ROW/COLUMN now natively return Excel-standard arrays (no
+    // ExternalOverride / UnverifiedProvider needed).
+    let _ = preflight.needs_array_row_col_ext;
     Ok((wb, preflight, graph_build_ms))
 }
 

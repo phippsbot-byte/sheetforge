@@ -863,7 +863,7 @@ def run_adversarial_regressions(fd: Path, fc: Path):
     ws.title = "WorkCap"
     ws["A1"] = 1
     for r in range(2, 502):
-        ws.cell(r, 1, f"=ROW(A{r})+A1")
+        ws.cell(r, 1, f"=UNKNOWN_WORKCAP_FN(A{r})+A1")
     for r in range(2, 1002):
         ws.cell(r, 2, f"=SUM($A$2:$A$501)+{r}")
     p_h9 = SCRATCH / "fixture_h9_workcap.xlsx"

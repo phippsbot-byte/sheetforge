@@ -1,6 +1,6 @@
 [package]
 name = "sheetforge"
-version = "0.11.1"
+version = "0.11.2"
 edition = "2024"
 description = "Lossless, zero-LibreOffice spreadsheet engine, CLI, and MCP server for AI agents"
 license = "MIT OR Apache-2.0"
@@ -41,3 +41,15 @@ strip = true
 inherits = "release"
 lto = false
 codegen-units = 16
+
+# Temporary upstream Formualizer 0.17.1 patches (pending upstream merge):
+#   1. perf(workbook): wrap declare_anchors in with_declaration_window (#758 follow-up, ~60x faster graph build on array-heavy workbooks)
+#   2. feat(eval): return Excel-standard row/col arrays from builtin ROW/COLUMN (avoids UnverifiedProvider affected-closure blowup)
+[patch.crates-io]
+formualizer = { git = "https://github.com/phippsbot-byte/formualizer.git", rev = "b64fbb4f79a5252636abe59bd09c7d130c375e3c" }
+formualizer-common = { git = "https://github.com/phippsbot-byte/formualizer.git", rev = "b64fbb4f79a5252636abe59bd09c7d130c375e3c" }
+formualizer-eval = { git = "https://github.com/phippsbot-byte/formualizer.git", rev = "b64fbb4f79a5252636abe59bd09c7d130c375e3c" }
+formualizer-macros = { git = "https://github.com/phippsbot-byte/formualizer.git", rev = "b64fbb4f79a5252636abe59bd09c7d130c375e3c" }
+formualizer-parse = { git = "https://github.com/phippsbot-byte/formualizer.git", rev = "b64fbb4f79a5252636abe59bd09c7d130c375e3c" }
+formualizer-sheetport = { git = "https://github.com/phippsbot-byte/formualizer.git", rev = "b64fbb4f79a5252636abe59bd09c7d130c375e3c" }
+formualizer-workbook = { git = "https://github.com/phippsbot-byte/formualizer.git", rev = "b64fbb4f79a5252636abe59bd09c7d130c375e3c" }

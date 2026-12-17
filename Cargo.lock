@@ -782,8 +782,7 @@ dependencies = [
 [[package]]
 name = "formualizer"
 version = "0.17.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b19023961942d48b8a3aad909b4130a20ed57d76020e7b5684c52aa6155d20ca"
+source = "git+https://github.com/phippsbot-byte/formualizer.git?rev=b64fbb4f79a5252636abe59bd09c7d130c375e3c#b64fbb4f79a5252636abe59bd09c7d130c375e3c"
 dependencies = [
  "formualizer-common",
  "formualizer-eval",
@@ -796,8 +795,7 @@ dependencies = [
 [[package]]
 name = "formualizer-common"
 version = "4.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6dfe7a22f8313efe52080a323855ad304e98ad389fb3d74a50b851b122fed670"
+source = "git+https://github.com/phippsbot-byte/formualizer.git?rev=b64fbb4f79a5252636abe59bd09c7d130c375e3c#b64fbb4f79a5252636abe59bd09c7d130c375e3c"
 dependencies = [
  "chrono",
  "serde",
@@ -806,8 +804,7 @@ dependencies = [
 [[package]]
 name = "formualizer-eval"
 version = "0.17.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00688724b09eb9b2654aa577805a72daae37f560b6738fdb89a6a57dc9dceaed"
+source = "git+https://github.com/phippsbot-byte/formualizer.git?rev=b64fbb4f79a5252636abe59bd09c7d130c375e3c#b64fbb4f79a5252636abe59bd09c7d130c375e3c"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -834,8 +831,7 @@ dependencies = [
 [[package]]
 name = "formualizer-macros"
 version = "0.17.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6a141b36b8a6f5c3e95a7fbad24cce0c1c90049428e3c8719ff08036ec44eb6"
+source = "git+https://github.com/phippsbot-byte/formualizer.git?rev=b64fbb4f79a5252636abe59bd09c7d130c375e3c#b64fbb4f79a5252636abe59bd09c7d130c375e3c"
 dependencies = [
  "quote",
  "syn 2.0.119",
@@ -844,8 +840,7 @@ dependencies = [
 [[package]]
 name = "formualizer-parse"
 version = "4.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c30bce3f9ec05fba60e851a1a5d9f0ae57b9238172ce328231f5849ee813f29"
+source = "git+https://github.com/phippsbot-byte/formualizer.git?rev=b64fbb4f79a5252636abe59bd09c7d130c375e3c#b64fbb4f79a5252636abe59bd09c7d130c375e3c"
 dependencies = [
  "formualizer-common",
  "smallvec",
@@ -854,8 +849,7 @@ dependencies = [
 [[package]]
 name = "formualizer-sheetport"
 version = "0.17.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e1af60ec7bba205fe9534f4b50ca43ead632cf50f4624d964a26d815ef77c7a"
+source = "git+https://github.com/phippsbot-byte/formualizer.git?rev=b64fbb4f79a5252636abe59bd09c7d130c375e3c#b64fbb4f79a5252636abe59bd09c7d130c375e3c"
 dependencies = [
  "chrono",
  "formualizer-common",
@@ -871,8 +865,7 @@ dependencies = [
 [[package]]
 name = "formualizer-workbook"
 version = "0.17.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dba8c09b2ad1c1974569ec8a6927262713c95321cc6fa1927218a3ab2f26579c"
+source = "git+https://github.com/phippsbot-byte/formualizer.git?rev=b64fbb4f79a5252636abe59bd09c7d130c375e3c#b64fbb4f79a5252636abe59bd09c7d130c375e3c"
 dependencies = [
  "atoi_simd",
  "chrono",
@@ -1700,7 +1693,7 @@ dependencies = [
 
 [[package]]
 name = "sheetforge"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1725,8 +1718,7 @@ dependencies = [
 [[package]]
 name = "sheetport-spec"
 version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c49d7bf2fe1923c061a2676a091666b9be461b85eb63b44b2156225467c3503"
+source = "git+https://github.com/phippsbot-byte/formualizer.git?rev=b64fbb4f79a5252636abe59bd09c7d130c375e3c#b64fbb4f79a5252636abe59bd09c7d130c375e3c"
 dependencies = [
  "anyhow",
  "chrono",
