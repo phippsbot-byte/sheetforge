@@ -797,7 +797,7 @@ fn main() -> Result<()> {
                     );
                 }
             }
-            if report.error_count > 0 {
+            if !report.healthy {
                 std::process::exit(1);
             }
         }

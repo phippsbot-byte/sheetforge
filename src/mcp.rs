@@ -150,7 +150,9 @@ fn tool_definitions() -> Value {
                     "in_place": { "type": "boolean", "default": false },
                     "dry_run": { "type": "boolean", "default": false },
                     "no_recalc": { "type": "boolean", "default": false, "description": "Surgical OOXML patch-only mode without invoking the calculation engine" },
-                    "max_formulas": { "type": "integer", "description": "Optional max formula cell limit override (default 2000000)" }
+                    "max_formulas": { "type": "integer", "description": "Optional max formula cell limit override (default 2000000)" },
+                    "max_work": { "type": "integer", "description": "Optional max affected-dependency work-unit budget override" },
+                    "lenient": { "type": "boolean", "default": false, "description": "Bypass malformed duplicate/out-of-order rows and unparseable formulas" }
                 },
                 "required": ["path", "edits"]
             }
@@ -163,7 +165,10 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "path": { "type": "string" },
                     "output": { "type": "string" },
-                    "in_place": { "type": "boolean", "default": false }
+                    "in_place": { "type": "boolean", "default": false },
+                    "max_formulas": { "type": "integer" },
+                    "max_work": { "type": "integer" },
+                    "lenient": { "type": "boolean", "default": false }
                 },
                 "required": ["path"]
             }
@@ -174,7 +179,9 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string" }
+                    "path": { "type": "string" },
+                    "max_formulas": { "type": "integer" },
+                    "max_work": { "type": "integer" }
                 },
                 "required": ["path"]
             }
@@ -262,7 +269,10 @@ fn tool_definitions() -> Value {
                     "path": { "type": "string" },
                     "input": { "type": "string", "description": "Primary sweep like 'Assumptions!B2=1000000,1500000,2000000'" },
                     "input2": { "type": "string", "description": "Optional second sweep for 2D grid like 'Assumptions!B3=0.15,0.20,0.25'" },
-                    "outputs": { "type": "array", "items": { "type": "string" }, "description": "Output cell(s) to observe, e.g. ['Model!F5']" }
+                    "outputs": { "type": "array", "items": { "type": "string" }, "description": "Output cell(s) to observe, e.g. ['Model!F5']" },
+                    "max_formulas": { "type": "integer" },
+                    "max_work": { "type": "integer" },
+                    "lenient": { "type": "boolean", "default": false }
                 },
                 "required": ["path", "input", "outputs"]
             }
@@ -277,7 +287,10 @@ fn tool_definitions() -> Value {
                     "target": { "type": "string", "description": "Target constraint like 'Model!F5=0'" },
                     "vary": { "type": "string", "description": "Input cell to vary, e.g. 'Assumptions!B2'" },
                     "tolerance": { "type": "number", "default": 1e-6 },
-                    "apply_output": { "type": "string", "description": "Optional path to write a losslessly patched workbook with the solved value" }
+                    "apply_output": { "type": "string", "description": "Optional path to write a losslessly patched workbook with the solved value" },
+                    "max_formulas": { "type": "integer" },
+                    "max_work": { "type": "integer" },
+                    "lenient": { "type": "boolean", "default": false }
                 },
                 "required": ["path", "target", "vary"]
             }
@@ -302,7 +315,10 @@ fn tool_definitions() -> Value {
                             "required": ["name", "inputs"]
                         }
                     },
-                    "include_baseline": { "type": "boolean", "default": true }
+                    "include_baseline": { "type": "boolean", "default": true },
+                    "max_formulas": { "type": "integer" },
+                    "max_work": { "type": "integer" },
+                    "lenient": { "type": "boolean", "default": false }
                 },
                 "required": ["path", "outputs", "scenarios"]
             }
@@ -390,7 +406,37 @@ fn extract_render_prefs(args: &Value) -> RenderPrefs {
     }
 }
 
+/// RAII guard that snapshots and restores process-wide engine options (`max_formulas`, `max_work`,
+/// `lenient`) around every single MCP tool call so no per-call override ever leaks into subsequent
+/// requests (fixes H10!).
+struct ScopedMcpOptions {
+    saved: crate::engine::EngineRuntimeSnapshot,
+}
+
+impl ScopedMcpOptions {
+    fn apply(args: &Value) -> Self {
+        let saved = crate::engine::snapshot_engine_options();
+        if let Some(limit) = args.get("max_formulas").and_then(|v| v.as_u64()) {
+            set_max_formulas_limit(limit as usize);
+        }
+        if let Some(work) = args.get("max_work").and_then(|v| v.as_u64()) {
+            crate::engine::set_max_work_limit(work);
+        }
+        if let Some(lenient) = args.get("lenient").and_then(|v| v.as_bool()) {
+            crate::engine::set_lenient_mode(lenient);
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for ScopedMcpOptions {
+    fn drop(&mut self) {
+        crate::engine::restore_engine_options(self.saved);
+    }
+}
+
 fn dispatch_tool_content(name: &str, args: &Value) -> Result<Vec<Value>> {
+    let _opts_guard = ScopedMcpOptions::apply(args);
     if name == "sheet_photo" {
         let p = Path::new(req_str(args, "path")?);
         let range = args.get("range").and_then(|v| v.as_str());
@@ -437,17 +483,6 @@ fn dispatch_tool_content(name: &str, args: &Value) -> Result<Vec<Value>> {
 }
 
 fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
-    if let Some(limit) = args.get("max_formulas").and_then(|v| v.as_u64()) {
-        set_max_formulas_limit(limit as usize);
-    }
-    if let Some(work) = args.get("max_work").and_then(|v| v.as_u64()) {
-        crate::engine::set_max_work_limit(work);
-    }
-    let lenient = args
-        .get("lenient")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    crate::engine::set_lenient_mode(lenient);
     match name {
         "sheet_inspect" => {
             let p = Path::new(req_str(args, "path")?);

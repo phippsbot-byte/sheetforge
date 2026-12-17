@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -63,17 +63,24 @@ pub struct StyleRegistry {
 impl StyleRegistry {
     pub fn from_xlsx_bytes(bytes: &[u8]) -> Self {
         let mut reg = Self::with_builtin_formats();
+        if crate::ooxml_sanitize::validate_xlsx_zip_safety(bytes).is_err() {
+            return reg;
+        }
         let Ok(mut archive) = ZipArchive::new(Cursor::new(bytes)) else {
             return reg;
         };
-        let theme_palette = parse_workbook_theme_palette(&mut archive);
-        let Ok(mut file) = archive.by_name("xl/styles.xml") else {
+        let mut total_expanded = 0u64;
+        let theme_palette = parse_workbook_theme_palette(&mut archive, &mut total_expanded);
+        let Ok(raw_styles) = crate::ooxml_sanitize::read_zip_entry_bounded_bytes(
+            &mut archive,
+            "xl/styles.xml",
+            &mut total_expanded,
+        ) else {
             return reg;
         };
-        let mut xml = String::new();
-        if file.read_to_string(&mut xml).is_err() {
+        let Ok(xml) = String::from_utf8(raw_styles) else {
             return reg;
-        }
+        };
 
         let mut reader = Reader::from_str(&xml);
         let mut buf = Vec::new();
@@ -450,15 +457,21 @@ fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
 }
 
 /// Parse real OOXML theme colors from `xl/theme/theme1.xml` (`<a:clrScheme>`).
-fn parse_workbook_theme_palette(archive: &mut ZipArchive<Cursor<&[u8]>>) -> [[u8; 3]; 12] {
+fn parse_workbook_theme_palette(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    total_expanded: &mut u64,
+) -> [[u8; 3]; 12] {
     let mut palette = DEFAULT_THEME_PALETTE;
-    let Ok(mut file) = archive.by_name("xl/theme/theme1.xml") else {
+    let Ok(raw_theme) = crate::ooxml_sanitize::read_zip_entry_bounded_bytes(
+        archive,
+        "xl/theme/theme1.xml",
+        total_expanded,
+    ) else {
         return palette;
     };
-    let mut xml = String::new();
-    if file.read_to_string(&mut xml).is_err() {
+    let Ok(xml) = String::from_utf8(raw_theme) else {
         return palette;
-    }
+    };
 
     let mut reader = Reader::from_str(&xml);
     let mut buf = Vec::new();

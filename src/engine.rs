@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -23,8 +23,8 @@ use crate::render::{
 use crate::style_writer::{SheetStyleSpec, apply_create_styles};
 use crate::xml_patch::{
     FormulaCacheValue, PackageInventory, PreservationReceipt, RawXmlEdit, RawXmlValue,
-    backfill_formula_caches_lossless, compare_zip_parts, inject_formula_edits_lossless,
-    inject_raw_edits_lossless, inspect_zip_package, parse_all_sheets_xml_meta, sha256_hex,
+    backfill_formula_caches_lossless, compare_zip_parts, inject_raw_edits_lossless,
+    inspect_zip_package, parse_all_sheets_xml_meta, sha256_hex,
 };
 
 /// Default formula limit for trusted local workbooks (2,000,000 formulas; formualizer's raw default is 100k).
@@ -36,6 +36,7 @@ pub const REL_DIFF_ABS_FLOOR: f64 = 1e-6;
 
 static MAX_FORMULAS_LIMIT: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_FORMULAS);
 static MAX_WORK_LIMIT: AtomicU64 = AtomicU64::new(DEFAULT_MAX_WORK);
+static MAX_WORK_EXPLICIT: AtomicBool = AtomicBool::new(false);
 static LENIENT_MODE: AtomicBool = AtomicBool::new(false);
 
 pub fn set_max_formulas_limit(limit: usize) {
@@ -43,11 +44,37 @@ pub fn set_max_formulas_limit(limit: usize) {
 }
 
 pub fn set_max_work_limit(limit: u64) {
-    MAX_WORK_LIMIT.store(limit.max(100_000), Ordering::Relaxed);
+    MAX_WORK_LIMIT.store(limit.max(1), Ordering::Relaxed);
+    MAX_WORK_EXPLICIT.store(true, Ordering::Relaxed);
 }
 
 pub fn set_lenient_mode(enabled: bool) {
     LENIENT_MODE.store(enabled, Ordering::Relaxed);
+}
+
+/// Snapshot of process-wide engine options so MCP calls can cleanly scope & restore them (H10).
+#[derive(Debug, Clone, Copy)]
+pub struct EngineRuntimeSnapshot {
+    pub max_formulas: usize,
+    pub max_work: u64,
+    pub max_work_explicit: bool,
+    pub lenient: bool,
+}
+
+pub fn snapshot_engine_options() -> EngineRuntimeSnapshot {
+    EngineRuntimeSnapshot {
+        max_formulas: MAX_FORMULAS_LIMIT.load(Ordering::Relaxed),
+        max_work: MAX_WORK_LIMIT.load(Ordering::Relaxed),
+        max_work_explicit: MAX_WORK_EXPLICIT.load(Ordering::Relaxed),
+        lenient: LENIENT_MODE.load(Ordering::Relaxed),
+    }
+}
+
+pub fn restore_engine_options(snap: EngineRuntimeSnapshot) {
+    MAX_FORMULAS_LIMIT.store(snap.max_formulas, Ordering::Relaxed);
+    MAX_WORK_LIMIT.store(snap.max_work, Ordering::Relaxed);
+    MAX_WORK_EXPLICIT.store(snap.max_work_explicit, Ordering::Relaxed);
+    LENIENT_MODE.store(snap.lenient, Ordering::Relaxed);
 }
 
 pub fn is_lenient_mode() -> bool {
@@ -71,16 +98,21 @@ pub fn current_max_formulas_limit() -> usize {
     configured
 }
 
+/// Effective `max_affected_work` actually passed to formualizer (H9).
+/// When the user explicitly sets `--max-work` or `SHEETFORGE_MAX_WORK`, that exact value is honored
+/// (even if lower than `max_formulas * 200`). Otherwise scales cleanly with `max_formulas`.
 pub fn current_max_work_limit() -> u64 {
-    let configured = MAX_WORK_LIMIT.load(Ordering::Relaxed);
-    if configured == DEFAULT_MAX_WORK
-        && let Ok(env_val) = std::env::var("SHEETFORGE_MAX_WORK")
+    if MAX_WORK_EXPLICIT.load(Ordering::Relaxed) {
+        return MAX_WORK_LIMIT.load(Ordering::Relaxed);
+    }
+    if let Ok(env_val) = std::env::var("SHEETFORGE_MAX_WORK")
         && let Ok(parsed) = env_val.trim().parse::<u64>()
-        && parsed >= 100_000
+        && parsed >= 1
     {
         return parsed;
     }
-    configured
+    let max_f = current_max_formulas_limit();
+    DEFAULT_MAX_WORK.max((max_f as u64).saturating_mul(200))
 }
 
 /// Build `XlsxRecalculateOptions` scaled for trusted local workbooks up to
@@ -94,7 +126,7 @@ pub fn workbook_recalc_options() -> XlsxRecalculateOptions {
     opts.limits.max_operation_roots = max_f;
     opts.limits.max_operation_text_bytes = 64 << 20;
     opts.limits.max_affected_regions = max_f;
-    opts.limits.max_affected_work = max_w.max((max_f as u64).saturating_mul(200));
+    opts.limits.max_affected_work = max_w;
     opts.limits.max_input_bytes = 256 << 20;
     opts.limits.max_expanded_bytes = 1024 << 20;
     opts.limits.max_worksheet_bytes = 512 << 20;
@@ -105,12 +137,13 @@ pub fn workbook_recalc_options() -> XlsxRecalculateOptions {
 }
 
 /// Run OOXML preflight/normalization, enforce strict vs lenient blocking defects, open the workbook
-/// in source-preserving mode, and install runtime extensions.
+/// in source-preserving mode, and install runtime extensions ONLY if needed (H4) with 100%
+/// identical calculation semantics between read-only and preserving paths (C4).
 fn open_preserving_with_preflight(
     bytes: &[u8],
     context: &str,
     lenient: bool,
-    read_only_fast: bool,
+    detach_for_read_only: bool,
 ) -> Result<(Workbook, PreflightResult, f64)> {
     let preflight = preflight_and_normalize_xlsx(bytes, lenient)?;
     if !lenient && preflight.has_blocking_defects() {
@@ -121,18 +154,15 @@ fn open_preserving_with_preflight(
         Workbook::open_preserving(preflight.normalized_bytes.clone(), workbook_recalc_options())
             .map_err(|e| explain_recalc_err(context, e))?;
     let graph_build_ms = t_open.elapsed().as_secs_f64() * 1000.0;
-    if read_only_fast {
+    if detach_for_read_only {
         wb.detach_preserving();
-        crate::engine_ext::install_read_only_fast_extensions();
-    } else {
-        crate::engine_ext::install_excel_extensions();
     }
+    crate::engine_ext::install_excel_extensions_if_needed(preflight.needs_array_row_col_ext);
     Ok((wb, preflight, graph_build_ms))
 }
 
-/// Open an `.xlsx`/`.xlsm` in source-preserving mode for read-only / in-memory workloads
-/// (`whatif`, `scenarios`, `goalseek`, etc.) using the active lenient setting and fast horizontal
-/// `SUMIF`/`SUMIFS` extensions.
+/// Open an `.xlsx`/`.xlsm` in detached in-memory mode for read-only workloads (`whatif`, `scenarios`,
+/// `goalseek`) using the active lenient setting and identical calculation semantics.
 fn open_preserving_extended(bytes: Vec<u8>, context: &str) -> Result<Workbook> {
     let (wb, _, _) = open_preserving_with_preflight(&bytes, context, is_lenient_mode(), true)?;
     Ok(wb)
@@ -141,10 +171,11 @@ fn open_preserving_extended(bytes: Vec<u8>, context: &str) -> Result<Workbook> {
 /// Convert an evaluated Workbook into preserved `.xlsx` bytes, backfilling any formula `<v>`
 /// caches left blank solely because Sheetforge's verified `ROW()` / `COLUMN()` array extensions
 /// were invoked, and restoring untouched original `<f>` formulas for lowered `ROW(INDIRECT)` and
-/// lenient-excluded cells.
+/// lenient-excluded cells (NEVER overwriting explicitly edited coordinates — fixes C1!).
 fn materialize_preserved_extended(
     wb: &Workbook,
     preflight: Option<&PreflightResult>,
+    edited_coords: &HashSet<(String, u32, u32)>,
     context: &str,
 ) -> Result<formualizer::XlsxRecalculateResult> {
     let mut res = wb
@@ -152,7 +183,8 @@ fn materialize_preserved_extended(
         .map_err(|e| explain_recalc_err(context, e))?;
 
     if res.coverage != formualizer_workbook::SourceCalculationCoverage::Complete {
-        let parsed = parse_all_sheets_xml_meta(&res.bytes).unwrap_or_default();
+        let parsed = parse_all_sheets_xml_meta(&res.bytes)
+            .context("failed to inspect preserved workbook metadata for cache backfill")?;
         let mut caches: BTreeMap<(String, u32, u32), FormulaCacheValue> = BTreeMap::new();
         for (sheet, info) in &parsed {
             for (&(r, c), meta) in &info.cells {
@@ -182,14 +214,8 @@ fn materialize_preserved_extended(
         }
     }
 
-    if let Some(pf) = preflight
-        && (!pf.original_indirect_formulas.is_empty() || !pf.original_unparseable_cells.is_empty())
-    {
-        res.bytes = restore_original_formulas_lossless(
-            &res.bytes,
-            &pf.original_indirect_formulas,
-            &pf.original_unparseable_cells,
-        )?;
+    if let Some(pf) = preflight {
+        res.bytes = restore_original_formulas_lossless(&res.bytes, pf, edited_coords)?;
     }
 
     Ok(res)
@@ -207,7 +233,8 @@ fn recalculate_xlsx_bytes_extended(
         .map_err(|e| explain_recalc_err(context, e))?;
     let first_eval_ms = t_eval.elapsed().as_secs_f64() * 1000.0;
     let t_ser = Instant::now();
-    let res = materialize_preserved_extended(&wb, Some(&preflight), context)?;
+    let empty_edits = HashSet::new();
+    let res = materialize_preserved_extended(&wb, Some(&preflight), &empty_edits, context)?;
     let serialize_ms = t_ser.elapsed().as_secs_f64() * 1000.0;
     let timings = RecalcTimings {
         preflight_ms: preflight.elapsed_ms,
@@ -221,20 +248,26 @@ fn recalculate_xlsx_bytes_extended(
 pub fn explain_recalc_err(context: &str, err: impl std::fmt::Display) -> anyhow::Error {
     let msg = err.to_string();
     let lower = msg.to_ascii_lowercase();
-    if lower.contains("work_units") || lower.contains("affected-dependency query limit") {
+    if lower.contains("work_units") {
         anyhow::anyhow!(
-            "{context}: {msg} (exceeded `max_affected_work` = {}; raise with `--max-work <N>` or `SHEETFORGE_MAX_WORK=<N>`, or use `patch --no-recalc` for surgical OOXML edits)",
+            "{context}: {msg} (effective `max_affected_work` = {}; raise with `--max-work <N>` or `SHEETFORGE_MAX_WORK=<N>`, or use `patch --no-recalc` for surgical OOXML edits)",
             current_max_work_limit()
         )
-    } else if lower.contains("formula cell count")
-        || lower.contains("operation_roots")
-        || lower.contains("affected_regions")
-    {
+    } else if lower.contains("scratch_bytes") {
+        anyhow::anyhow!(
+            "{context}: {msg} (exceeded affected-dependency scratch memory budget `max_affected_scratch_bytes`; use `patch --no-recalc` for surgical OOXML edits)"
+        )
+    } else if lower.contains("output_items") || lower.contains("affected_regions") {
+        anyhow::anyhow!(
+            "{context}: {msg} (exceeded affected-region limit `max_affected_regions` = {}; raise with `--max-formulas <N>` or `SHEETFORGE_MAX_FORMULAS=<N>`)",
+            current_max_formulas_limit()
+        )
+    } else if lower.contains("formula cell count") || lower.contains("operation_roots") {
         anyhow::anyhow!(
             "{context}: {msg} (exceeded `max_formula_cells` = {}; raise with `--max-formulas <N>` or `SHEETFORGE_MAX_FORMULAS=<N>`, or use `patch --no-recalc` for surgical OOXML edits)",
             current_max_formulas_limit()
         )
-    } else if lower.contains("scratch") || lower.contains("bytes") && lower.contains("limit") {
+    } else if lower.contains("scratch") || (lower.contains("bytes") && lower.contains("limit")) {
         anyhow::anyhow!(
             "{context}: {msg} (exceeded OOXML memory/byte safety ceiling; use `patch --no-recalc` for surgical edits or split the workbook)"
         )
@@ -525,11 +558,6 @@ fn format_calamine_data(d: &Data) -> String {
     }
 }
 
-fn is_error_str(s: &str) -> bool {
-    let u = s.trim();
-    u.starts_with('#') && (u.ends_with('!') || u == "#N/A")
-}
-
 /// Parse an edit value string into either a formula or a typed cell content.
 #[derive(Debug, Clone)]
 pub enum ParsedEditValue {
@@ -571,6 +599,24 @@ pub fn parse_edit_spec(spec: &str) -> Result<(Option<String>, u32, u32, ParsedEd
     Ok((cref.sheet, cref.row, cref.col, parsed))
 }
 
+fn validate_xlsx_path_safety(path: &Path) -> Result<()> {
+    if is_xlsx_family(path) {
+        let meta = std::fs::metadata(path)
+            .with_context(|| format!("cannot stat '{}'", path.display()))?;
+        if meta.len() as usize > crate::ooxml_sanitize::MAX_ARCHIVE_BYTES {
+            bail!(
+                "workbook size {} bytes exceeds maximum supported input size ({} bytes)",
+                meta.len(),
+                crate::ooxml_sanitize::MAX_ARCHIVE_BYTES
+            );
+        }
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("cannot read file '{}'", path.display()))?;
+        crate::ooxml_sanitize::validate_xlsx_zip_safety(&bytes)?;
+    }
+    Ok(())
+}
+
 pub fn inspect_file(path: &Path) -> Result<InspectReport> {
     let t0 = Instant::now();
     let raw_bytes = std::fs::read(path)
@@ -578,14 +624,17 @@ pub fn inspect_file(path: &Path) -> Result<InspectReport> {
     let size_bytes = raw_bytes.len() as u64;
     let sha256 = sha256_hex(&raw_bytes);
     let format = file_ext(path);
+    if is_xlsx_family(path) {
+        crate::ooxml_sanitize::validate_xlsx_zip_safety(&raw_bytes)?;
+    }
     let mut wb = open_workbook_auto(path)
         .with_context(|| format!("failed to open workbook '{}'", path.display()))?;
 
     let (package, style_reg, xml_meta) = if is_xlsx_family(path) {
         (
-            inspect_zip_package(&raw_bytes).ok(),
+            Some(inspect_zip_package(&raw_bytes)?),
             StyleRegistry::from_xlsx_bytes(&raw_bytes),
-            parse_all_sheets_xml_meta(&raw_bytes).unwrap_or_default(),
+            parse_all_sheets_xml_meta(&raw_bytes)?,
         )
     } else {
         (None, StyleRegistry::default(), BTreeMap::new())
@@ -660,10 +709,8 @@ pub fn inspect_file(path: &Path) -> Result<InspectReport> {
     }
 
     let (stored_by, preflight_defects, auto_heals) = if is_xlsx_family(path) {
-        match preflight_and_normalize_xlsx(&raw_bytes, false) {
-            Ok(pf) => (pf.stored_by, pf.defects, pf.auto_heals),
-            Err(_) => (None, Vec::new(), Vec::new()),
-        }
+        let pf = preflight_and_normalize_xlsx(&raw_bytes, false)?;
+        (pf.stored_by, pf.defects, pf.auto_heals)
     } else {
         (None, Vec::new(), Vec::new())
     };
@@ -687,6 +734,7 @@ pub fn read_range(
     range_spec: Option<&str>,
     include_formulas: bool,
 ) -> Result<ReadResult> {
+    validate_xlsx_path_safety(path)?;
     let mut wb = open_workbook_auto(path)
         .with_context(|| format!("failed to open workbook '{}'", path.display()))?;
     let sheet_names = wb.sheet_names().to_vec();
@@ -802,11 +850,12 @@ fn snapshot_sparse_cells(
     wb: &Workbook,
     coords: &BTreeSet<(String, u32, u32)>,
     xml_fallback: Option<&BTreeMap<String, crate::xml_patch::SheetXmlInfo>>,
-) -> BTreeMap<(String, u32, u32), (String, Option<String>)> {
+) -> BTreeMap<(String, u32, u32), (String, Option<String>, bool)> {
     let mut map = BTreeMap::new();
     for (sheet, r, c) in coords {
         let v = wb.get_value(sheet, *r, *c);
         let f = wb.get_formula(sheet, *r, *c);
+        let mut is_err = matches!(v, Some(LiteralValue::Error(_)));
         let mut val_str = v.as_ref().map(format_literal).unwrap_or_default();
         if val_str.is_empty()
             && let Some(meta_map) = xml_fallback
@@ -815,9 +864,10 @@ fn snapshot_sparse_cells(
             && let Some(ref cached) = cm.cached_value
         {
             val_str = normalize_cached_str(cached);
+            is_err = cm.cell_type.as_deref() == Some("e");
         }
         if !val_str.is_empty() || f.is_some() {
-            map.insert((sheet.clone(), *r, *c), (val_str, f));
+            map.insert((sheet.clone(), *r, *c), (val_str, f, is_err));
         }
     }
     map
@@ -890,26 +940,69 @@ pub fn patch_file_with_options(
     let orig_bytes = std::fs::read(path)
         .with_context(|| format!("failed to read '{}'", path.display()))?;
 
+    // Blocker 10: Enforce package-wide ZIP safety admission BEFORE any XML consumer reads the archive!
+    crate::ooxml_sanitize::validate_xlsx_zip_safety(&orig_bytes)?;
+
     // Build sparse set of occupied coordinates directly from XML (avoids O(max_r * max_c) dense scans)
-    let xml_meta = parse_all_sheets_xml_meta(&orig_bytes).unwrap_or_default();
+    let xml_meta = parse_all_sheets_xml_meta(&orig_bytes)?;
 
     if no_recalc {
         let inv = inspect_zip_package(&orig_bytes)?;
-        let default_sheet = inv
-            .sheet_xml_paths
-            .keys()
-            .next()
+        // Use workbook tab order (NOT BTreeMap alphabetical order!) for default sheet resolution
+        let sheet_names: Vec<String> = if !inv.sheet_order.is_empty() {
+            inv.sheet_order.clone()
+        } else {
+            inv.sheet_xml_paths.keys().cloned().collect()
+        };
+        let default_sheet = sheet_names
+            .first()
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("workbook has no sheets"))?;
 
-        let mut raw_edits: Vec<RawXmlEdit> = Vec::with_capacity(edit_specs.len());
-        let mut value_count = 0usize;
-        let mut formula_count = 0usize;
-        let mut deltas = Vec::with_capacity(edit_specs.len());
+        let resolve_sheet = |opt: Option<String>| -> String {
+            match opt {
+                Some(s) => sheet_names
+                    .iter()
+                    .find(|cand| cand.eq_ignore_ascii_case(&s))
+                    .cloned()
+                    .unwrap_or(s),
+                None => default_sheet.clone(),
+            }
+        };
 
+        // Shared upfront formula validation + last-write-wins dedup (Item 1)
+        let mut dedup_raw: Vec<(String, u32, u32, ParsedEditValue)> = Vec::new();
+        let mut coord_idx: BTreeMap<(String, u32, u32), usize> = BTreeMap::new();
         for spec in edit_specs {
             let (sheet_opt, row, col, parsed) = parse_edit_spec(spec)?;
-            let sheet = sheet_opt.unwrap_or_else(|| default_sheet.clone());
+            let sheet = resolve_sheet(sheet_opt);
+            if let ParsedEditValue::Formula(ref f) = parsed {
+                let check_f = if f.trim_start().starts_with('=') {
+                    f.clone()
+                } else {
+                    format!("={f}")
+                };
+                if let Err(err) = formualizer_parse::parser::parse(&check_f) {
+                    bail!(
+                        "invalid formula in edit '{spec}': {err} (refusing to write unparseable formula)"
+                    );
+                }
+            }
+            let key = (sheet.to_ascii_lowercase(), row, col);
+            if let Some(&idx) = coord_idx.get(&key) {
+                dedup_raw[idx] = (sheet, row, col, parsed);
+            } else {
+                coord_idx.insert(key, dedup_raw.len());
+                dedup_raw.push((sheet, row, col, parsed));
+            }
+        }
+
+        let mut raw_edits: Vec<RawXmlEdit> = Vec::with_capacity(dedup_raw.len());
+        let mut value_count = 0usize;
+        let mut formula_count = 0usize;
+        let mut deltas = Vec::with_capacity(dedup_raw.len());
+
+        for (sheet, row, col, parsed) in dedup_raw {
             let before = xml_meta
                 .get(&sheet)
                 .and_then(|sm| sm.cells.get(&(row, col)))
@@ -985,7 +1078,7 @@ pub fn patch_file_with_options(
             dry_run,
             recalculated: false,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            edits_applied: edit_specs.len(),
+            edits_applied: raw_edits.len(),
             formula_edits: formula_count,
             value_edits: value_count,
             formula_cells_total: 0,
@@ -1010,36 +1103,92 @@ pub fn patch_file_with_options(
         is_lenient_mode(),
         false,
     )?;
-    let default_sheet = wb
-        .sheet_names()
-        .into_iter()
-        .next()
+    let sheet_names = wb.sheet_names();
+    let default_sheet = sheet_names
+        .first()
+        .cloned()
         .ok_or_else(|| anyhow::anyhow!("workbook has no sheets"))?;
+
+    // Blocker 1 + case-insensitive sheet resolution + deterministic last-write-wins dedup:
+    // If the user submits conflicting edits for the same cell (e.g. `A1=10` then `A1==8+6`),
+    // the LAST edit wins cleanly. Also validate every newly submitted formula up front so
+    // malformed `--set 'A1==1+*2'` is rejected instead of silently turned into literal `#VALUE!`.
+    let resolve_sheet_name = |opt: Option<String>| -> String {
+        match opt {
+            Some(s) => sheet_names
+                .iter()
+                .find(|cand| cand.eq_ignore_ascii_case(&s))
+                .cloned()
+                .unwrap_or(s),
+            None => default_sheet.clone(),
+        }
+    };
+
+    let mut dedup_edits: Vec<(String, u32, u32, ParsedEditValue)> = Vec::new();
+    let mut coord_to_idx: BTreeMap<(String, u32, u32), usize> = BTreeMap::new();
+    for spec in edit_specs {
+        let (sheet_opt, row, col, parsed) = parse_edit_spec(spec)?;
+        let sheet = resolve_sheet_name(sheet_opt);
+        if let ParsedEditValue::Formula(ref f) = parsed {
+            let check_f = if f.trim_start().starts_with('=') {
+                f.clone()
+            } else {
+                format!("={f}")
+            };
+            if let Err(err) = formualizer_parse::parser::parse(&check_f) {
+                bail!(
+                    "invalid formula in edit '{spec}': {err} (refusing to write unparseable formula)"
+                );
+            }
+        }
+        let key = (sheet.to_ascii_lowercase(), row, col);
+        if let Some(&idx) = coord_to_idx.get(&key) {
+            dedup_edits[idx] = (sheet, row, col, parsed);
+        } else {
+            coord_to_idx.insert(key, dedup_edits.len());
+            dedup_edits.push((sheet, row, col, parsed));
+        }
+    }
 
     let mut value_edits: Vec<XlsxCellEdit> = Vec::new();
     let mut formula_edits: Vec<(String, u32, u32, String)> = Vec::new();
     let mut input_coords: BTreeSet<(String, u32, u32)> = BTreeSet::new();
+    let mut value_edited_coords: HashSet<(String, u32, u32)> = HashSet::new();
 
-    for spec in edit_specs {
-        let (sheet_opt, row, col, parsed) = parse_edit_spec(spec)?;
-        let sheet = sheet_opt.unwrap_or_else(|| default_sheet.clone());
+    for (sheet, row, col, parsed) in dedup_edits {
         input_coords.insert((sheet.clone(), row, col));
         tracked_coords.insert((sheet.clone(), row, col));
         match parsed {
-            ParsedEditValue::Value(content) => value_edits.push(XlsxCellEdit {
-                sheet,
-                row,
-                col,
-                content,
-            }),
+            ParsedEditValue::Value(content) => {
+                value_edited_coords.insert((sheet.clone(), row, col));
+                value_edits.push(XlsxCellEdit {
+                    sheet,
+                    row,
+                    col,
+                    content,
+                });
+            }
             ParsedEditValue::Formula(f) => formula_edits.push((sheet, row, col, f)),
         }
     }
 
     // Snapshot baseline values BEFORE applying edits (using loaded cached values + XML fallback — avoids double full recalc!)
     let before_snap = snapshot_sparse_cells(&wb, &tracked_coords, Some(&xml_meta));
+    let edited_coords_set: HashSet<(String, u32, u32)> = input_coords.iter().cloned().collect();
 
-    let (after_snap, recalc_res) = if formula_edits.is_empty() {
+    // Item 2: Whenever ANY formula edit is present OR a value edit sets a non-integer while F5
+    // formulas exist, apply ALL edits against UNLOWERED input BEFORE running preflight/F5 lowering
+    // so F5 eligibility ALWAYS sees the exact post-edit values & formula cells!
+    let any_non_int_value_edit = value_edits.iter().any(|ve| match &ve.content {
+        XlsxCellContent::Number(n) => {
+            !(n.is_finite() && n.fract() == 0.0 && *n >= 1.0 && *n <= 1_048_576.0)
+        }
+        _ => true,
+    });
+    let must_repreflight_post_edit =
+        any_non_int_value_edit && !preflight.original_indirect_formulas.is_empty();
+
+    let (after_snap, recalc_res) = if formula_edits.is_empty() && !must_repreflight_post_edit {
         // FAST PATH: single workbook instance, zero second ZIP parse or Arrow reload!
         wb.apply_preserving_edits(&value_edits)
             .map_err(|e| anyhow::anyhow!("failed to apply cell edits: {e}"))?;
@@ -1048,33 +1197,80 @@ pub fn patch_file_with_options(
         let res = materialize_preserved_extended(
             &wb,
             Some(&preflight),
+            &edited_coords_set,
             "failed to serialize preserved XLSX",
         )?;
         let snap = snapshot_sparse_cells(&wb, &tracked_coords, None);
         (snap, res)
     } else {
-        // FORMULA PATH: surgical XML formula injection + single recalc pass
+        // UNIFIED POST-EDIT PREFLIGHT PATH (C1 + C2 + Blocker 1 + Item 2):
+        // Apply ALL edits (value + formula) to pre-lowering XML so preflight/F5 sees the exact
+        // post-edit cell types/values/formulas! Only use `preflight.normalized_bytes` as base if
+        // an edit directly overwrites a broken shared-formula anchor that preflight already cleaned.
         drop(wb);
-        let working_bytes = inject_formula_edits_lossless(&orig_bytes, &formula_edits)?;
+        let hits_broken_shared_anchor = !preflight.excluded_shared_followers_by_anchor.is_empty()
+            && formula_edits.iter().any(|(_, r, c, _)| {
+                let a1 = format_a1(*r, *c).to_ascii_uppercase();
+                preflight
+                    .excluded_shared_followers_by_anchor
+                    .keys()
+                    .any(|(_, anc)| anc.eq_ignore_ascii_case(&a1))
+            });
+        let base_bytes = if hits_broken_shared_anchor {
+            // Restore original F5 expressions on top of broken-shared-cleaned XML so F5 still re-evaluates!
+            restore_original_formulas_lossless(
+                &preflight.normalized_bytes,
+                &preflight,
+                &edited_coords_set,
+            )?
+        } else {
+            orig_bytes.clone()
+        };
+        let mut all_raw_edits: Vec<RawXmlEdit> =
+            Vec::with_capacity(value_edits.len() + formula_edits.len());
+        for ve in &value_edits {
+            let raw_val = match &ve.content {
+                XlsxCellContent::Clear => RawXmlValue::Clear,
+                XlsxCellContent::Number(n) => RawXmlValue::Number(*n),
+                XlsxCellContent::Boolean(b) => RawXmlValue::Bool(*b),
+                XlsxCellContent::Text(s) => RawXmlValue::Text(s.clone()),
+                other => RawXmlValue::Text(format!("{other:?}")),
+            };
+            all_raw_edits.push(RawXmlEdit {
+                sheet: ve.sheet.clone(),
+                row: ve.row,
+                col: ve.col,
+                value: raw_val,
+            });
+        }
+        for (sheet, r, c, f) in &formula_edits {
+            all_raw_edits.push(RawXmlEdit {
+                sheet: sheet.clone(),
+                row: *r,
+                col: *c,
+                value: RawXmlValue::Formula(f.clone()),
+            });
+        }
+        let working_bytes = inject_raw_edits_lossless(&base_bytes, &all_raw_edits, false)?;
         let (mut after_wb, after_pf, _) = open_preserving_with_preflight(
             &working_bytes,
             "failed to open patched workbook for recalculation",
             is_lenient_mode(),
             false,
         )?;
-        if !value_edits.is_empty() {
-            after_wb
-                .apply_preserving_edits(&value_edits)
-                .map_err(|e| anyhow::anyhow!("failed to apply value edits: {e}"))?;
-        }
         after_wb
             .evaluate_all()
             .map_err(|e| explain_recalc_err("recalculation failed", e))?;
-        let res = materialize_preserved_extended(
+        let mut res = materialize_preserved_extended(
             &after_wb,
             Some(&after_pf),
+            &value_edited_coords,
             "failed to serialize preserved XLSX",
         )?;
+        if hits_broken_shared_anchor {
+            res.bytes =
+                restore_original_formulas_lossless(&res.bytes, &preflight, &edited_coords_set)?;
+        }
         let snap = snapshot_sparse_cells(&after_wb, &tracked_coords, None);
         (snap, res)
     };
@@ -1084,18 +1280,18 @@ pub fn patch_file_with_options(
     let mut new_errors = Vec::new();
 
     for key in &tracked_coords {
-        let (b_val, b_f) = before_snap
+        let (b_val, b_f, b_err) = before_snap
             .get(key)
             .cloned()
-            .unwrap_or_else(|| (String::new(), None));
-        let (a_val, a_f) = after_snap
+            .unwrap_or_else(|| (String::new(), None, false));
+        let (a_val, a_f, a_err) = after_snap
             .get(key)
             .cloned()
-            .unwrap_or_else(|| (String::new(), None));
+            .unwrap_or_else(|| (String::new(), None, false));
 
-        if b_val != a_val || b_f != a_f {
+        if b_val != a_val || b_f != a_f || b_err != a_err {
             let a1 = format_a1(key.1, key.2);
-            if is_error_str(&a_val) && !is_error_str(&b_val) {
+            if a_err && !b_err {
                 new_errors.push(format!("{}!{}: {} (was '{}')", key.0, a1, a_val, b_val));
             }
             deltas.push(CellDelta {
@@ -1135,7 +1331,7 @@ pub fn patch_file_with_options(
         dry_run,
         recalculated: true,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        edits_applied: edit_specs.len(),
+        edits_applied: value_edits.len() + formula_edits.len(),
         formula_edits: formula_edits.len(),
         value_edits: value_edits.len(),
         formula_cells_total: recalc_res.formula_cells,
@@ -1192,12 +1388,12 @@ pub fn audit_file(path: &Path) -> Result<AuditReport> {
 
     let bytes = std::fs::read(path)
         .with_context(|| format!("failed to read '{}'", path.display()))?;
-    let xml_sheets = parse_all_sheets_xml_meta(&bytes)?;
 
     // `audit` ALWAYS opens malformed workbooks in lenient mode so it can report every F3/F4
     // OOXML defect alongside formula errors, stale caches, overrides, and overflow risks.
     let (mut wb, preflight, _) =
         open_preserving_with_preflight(&bytes, "failed to open workbook for audit", true, true)?;
+    let xml_sheets = parse_all_sheets_xml_meta(&preflight.normalized_bytes)?;
     wb.evaluate_all()
         .map_err(|e| explain_recalc_err("evaluation failed during audit", e))?;
 
@@ -1249,8 +1445,8 @@ pub fn audit_file(path: &Path) -> Result<AuditReport> {
             let formula = wb.get_formula(&sheet, r, c);
             let a1 = format_a1(r, c);
 
-            // 1. Excel error scan
-            if is_error_str(&val_str) {
+            // 1. Excel error scan (check typed LiteralValue::Error, never misclassifying text `"#N/A"`!)
+            if matches!(val, Some(LiteralValue::Error(_))) {
                 error_count += 1;
                 issues.push(AuditIssue {
                     severity: "error".into(),
@@ -1264,34 +1460,65 @@ pub fn audit_file(path: &Path) -> Result<AuditReport> {
                 });
             }
 
-            // 2. Stale / missing cached value detection
+            // 2. Stale / missing cached value detection (Item 3: type-aware text comparison & absent-cache check!)
             if let Some(ref f) = formula {
                 total_formulas += 1;
                 formula_rows_by_col.entry(c).or_default().push(r);
 
-                let cached = meta.cached_value.as_deref().unwrap_or("");
-                if cached.is_empty() && !val_str.is_empty() {
-                    stale_cache_count += 1;
-                    issues.push(AuditIssue {
-                        severity: "warning".into(),
-                        kind: "missing_cache".into(),
-                        sheet: sheet.clone(),
-                        cell: a1.clone(),
-                        message: format!(
-                            "formula {f} has NO cached value on disk (recalculated: {val_str}); run `sheetforge recalc`"
-                        ),
-                    });
-                } else if !values_equivalent(cached, &val_str) {
-                    stale_cache_count += 1;
-                    issues.push(AuditIssue {
-                        severity: "warning".into(),
-                        kind: "stale_cache".into(),
-                        sheet: sheet.clone(),
-                        cell: a1.clone(),
-                        message: format!(
-                            "stale cache on disk: stored '{cached}' != recalculated '{val_str}' (formula: {f})"
-                        ),
-                    });
+                let cache_is_text = matches!(
+                    meta.cell_type.as_deref(),
+                    Some("s" | "str" | "inlineStr")
+                );
+                let cache_is_bool = matches!(meta.cell_type.as_deref(), Some("b"));
+                let cache_is_err = matches!(meta.cell_type.as_deref(), Some("e"));
+                let eval_is_text = matches!(val, Some(LiteralValue::Text(_)));
+                let eval_is_bool = matches!(val, Some(LiteralValue::Boolean(_)));
+                let eval_is_err = matches!(val, Some(LiteralValue::Error(_)));
+                let kind_mismatch = cache_is_text != eval_is_text
+                    || cache_is_bool != eval_is_bool
+                    || cache_is_err != eval_is_err;
+
+                match meta.cached_value.as_deref() {
+                    None => {
+                        stale_cache_count += 1;
+                        issues.push(AuditIssue {
+                            severity: "warning".into(),
+                            kind: "missing_cache".into(),
+                            sheet: sheet.clone(),
+                            cell: a1.clone(),
+                            message: format!(
+                                "formula {f} has NO cached value on disk (recalculated: '{val_str}'); run `sheetforge recalc`"
+                            ),
+                        });
+                    }
+                    Some(cached) => {
+                        if cached.is_empty() && !val_str.is_empty() {
+                            stale_cache_count += 1;
+                            issues.push(AuditIssue {
+                                severity: "warning".into(),
+                                kind: "missing_cache".into(),
+                                sheet: sheet.clone(),
+                                cell: a1.clone(),
+                                message: format!(
+                                    "formula {f} has empty cached value on disk (recalculated: '{val_str}'); run `sheetforge recalc`"
+                                ),
+                            });
+                        } else if kind_mismatch
+                            || !values_equivalent_typed(cached, &val_str, cache_is_text, cache_is_bool)
+                        {
+                            stale_cache_count += 1;
+                            issues.push(AuditIssue {
+                                severity: "warning".into(),
+                                kind: "stale_cache".into(),
+                                sheet: sheet.clone(),
+                                cell: a1.clone(),
+                                message: format!(
+                                    "stale cache on disk: stored '{cached}' (type={:?}) != recalculated '{val_str}' (formula: {f})",
+                                    meta.cell_type.as_deref().unwrap_or("n")
+                                ),
+                            });
+                        }
+                    }
                 }
             } else if matches!(val, Some(LiteralValue::Number(_) | LiteralValue::Int(_))) {
                 numeric_rows_by_col
@@ -1362,16 +1589,21 @@ pub fn audit_file(path: &Path) -> Result<AuditReport> {
     })
 }
 
-fn values_equivalent(cached: &str, calc: &str) -> bool {
+fn values_equivalent_typed(cached: &str, calc: &str, cache_is_text: bool, cache_is_bool: bool) -> bool {
+    if cache_is_bool {
+        return (cached == "1" && calc == "TRUE")
+            || (cached == "0" && calc == "FALSE")
+            || cached == calc;
+    }
     if cached == calc {
         return true;
     }
+    // Item 3: NEVER numerically coerce text values ("003" != "3")!
+    if cache_is_text {
+        return false;
+    }
     if let (Ok(a), Ok(b)) = (cached.parse::<f64>(), calc.parse::<f64>()) {
         return (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0);
-    }
-    // Excel XML stores booleans as "1"/"0"
-    if (cached == "1" && calc == "TRUE") || (cached == "0" && calc == "FALSE") {
-        return true;
     }
     false
 }
@@ -1413,6 +1645,7 @@ pub struct VerifyReport {
     pub mismatches: usize,
     pub uncached_formulas: usize,
     pub excluded_unparseable_formulas: usize,
+    pub excluded_without_cache: usize,
     pub compat_warnings: usize,
     pub max_abs_diff: f64,
     pub max_rel_diff: f64,
@@ -1434,6 +1667,9 @@ pub fn verify_file(path: &Path, tolerance: f64, max_mismatches: usize) -> Result
     if !is_xlsx_family(path) {
         bail!("verify requires .xlsx/.xlsm; run `sheetforge convert` first");
     }
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        bail!("invalid --tol value '{tolerance}': tolerance must be a finite number >= 0");
+    }
     let bytes = std::fs::read(path)
         .with_context(|| format!("failed to read '{}'", path.display()))?;
 
@@ -1454,12 +1690,15 @@ pub fn verify_file(path: &Path, tolerance: f64, max_mismatches: usize) -> Result
     let first_eval_ms = t_eval.elapsed().as_secs_f64() * 1000.0;
 
     let t_cmp = Instant::now();
-    let mut total_formulas = 0usize;
+    let excluded_unparseable_formulas = preflight.excluded_unparseable_cells.len();
+    let excluded_without_cache = preflight.excluded_without_cache_cells.len();
+    // C3 FIX: total_formulas MUST include excluded unparseable formulas so partial coverage
+    // never collapses to `0/0 -> SAFE`!
+    let mut total_formulas = excluded_unparseable_formulas;
     let mut compared_formulas = 0usize;
     let mut exact_matches = 0usize;
     let mut within_tolerance = 0usize;
     let mut uncached_formulas = 0usize;
-    let excluded_unparseable_formulas = preflight.excluded_unparseable_cells.len();
     let compat_warnings = 0usize;
     let mut max_abs_diff = 0.0f64;
     let mut max_rel_diff = 0.0f64;
@@ -1486,11 +1725,25 @@ pub fn verify_file(path: &Path, tolerance: f64, max_mismatches: usize) -> Result
             let eval_val = wb.get_value(sheet, r, c);
             let eval_str = eval_val.as_ref().map(format_literal).unwrap_or_default();
 
+            let cache_is_text = matches!(
+                meta.cell_type.as_deref(),
+                Some("s" | "str" | "inlineStr")
+            );
+            let cache_is_bool = matches!(meta.cell_type.as_deref(), Some("b"));
+            let cache_is_err = matches!(meta.cell_type.as_deref(), Some("e"));
+            let eval_is_text = matches!(eval_val, Some(LiteralValue::Text(_)));
+            let eval_is_bool = matches!(eval_val, Some(LiteralValue::Boolean(_)));
+            let eval_is_err = matches!(eval_val, Some(LiteralValue::Error(_)));
+            let is_text = cache_is_text || eval_is_text;
+            let kind_mismatch = cache_is_text != eval_is_text
+                || cache_is_bool != eval_is_bool
+                || cache_is_err != eval_is_err;
+
             let Some(ref cached_raw) = meta.cached_value else {
                 uncached_formulas += 1;
                 continue;
             };
-            if cached_raw.is_empty() {
+            if cached_raw.is_empty() && !is_text {
                 uncached_formulas += 1;
                 continue;
             }
@@ -1498,23 +1751,45 @@ pub fn verify_file(path: &Path, tolerance: f64, max_mismatches: usize) -> Result
 
             compared_formulas += 1;
 
-            let cached_norm = match eval_val {
-                Some(LiteralValue::Boolean(_)) => match cached_trimmed {
+            // Only normalize Excel XML "1"/"0" -> "TRUE"/"FALSE" when the cache is actually Boolean (`t="b"`)!
+            let cached_norm = if cache_is_bool {
+                match cached_trimmed {
                     "1" => "TRUE",
                     "0" => "FALSE",
                     other => other,
-                },
-                _ => cached_raw.as_str(),
+                }
+            } else {
+                cached_raw.as_str()
             };
 
-            if let (Ok(c_num), Some(e_num)) = (
-                cached_trimmed.parse::<f64>(),
-                match eval_val {
-                    Some(LiteralValue::Number(n)) => Some(n),
-                    Some(LiteralValue::Int(i)) => Some(i as f64),
-                    _ => eval_str.trim().parse::<f64>().ok(),
-                },
-            ) {
+            if kind_mismatch {
+                all_mismatches.push(VerifyMismatch {
+                    sheet: sheet.clone(),
+                    cell: format_a1(r, c),
+                    formula,
+                    excel_cached: format!(
+                        "{cached_norm} (type={})",
+                        meta.cell_type.as_deref().unwrap_or("n")
+                    ),
+                    sheetforge_eval: eval_str,
+                    abs_diff: None,
+                    rel_diff: None,
+                    kind: "type_diff".into(),
+                });
+                continue;
+            }
+
+            // Item 3: NEVER numerically coerce text values ("003" vs "3")!
+            if !is_text
+                && let (Ok(c_num), Some(e_num)) = (
+                    cached_trimmed.parse::<f64>(),
+                    match eval_val {
+                        Some(LiteralValue::Number(n)) => Some(n),
+                        Some(LiteralValue::Int(i)) => Some(i as f64),
+                        _ => eval_str.trim().parse::<f64>().ok(),
+                    },
+                )
+            {
                 let abs_d = (c_num - e_num).abs();
                 let mag = c_num.abs().max(e_num.abs());
                 let rel_d = if mag >= REL_DIFF_ABS_FLOOR {
@@ -1528,7 +1803,9 @@ pub fn verify_file(path: &Path, tolerance: f64, max_mismatches: usize) -> Result
                 if mag >= REL_DIFF_ABS_FLOOR && rel_d > max_rel_diff {
                     max_rel_diff = rel_d;
                 }
-                if abs_d <= 1e-12 {
+                // M7 FIX: When tolerance == 0.0, require exact bitwise numeric equality (`abs_d == 0.0`).
+                let exact_thresh = if tolerance == 0.0 { 0.0 } else { 1e-12_f64.min(tolerance) };
+                if abs_d <= exact_thresh {
                     exact_matches += 1;
                 } else if abs_d <= tolerance || (mag >= REL_DIFF_ABS_FLOOR && rel_d <= tolerance) {
                     within_tolerance += 1;
@@ -1597,11 +1874,20 @@ pub fn verify_file(path: &Path, tolerance: f64, max_mismatches: usize) -> Result
         .map(|w| format!(" (stored by: {w})"))
         .unwrap_or_default();
     let excl_note = if excluded_unparseable_formulas > 0 {
-        format!("; {excluded_unparseable_formulas} unparseable formula(s) excluded under --lenient")
+        if excluded_without_cache > 0 {
+            format!(
+                "; {excluded_unparseable_formulas} unparseable formula(s) excluded under --lenient ({excluded_without_cache} lacked stored cache and evaluated as #VALUE!)"
+            )
+        } else {
+            format!("; {excluded_unparseable_formulas} unparseable formula(s) excluded under --lenient")
+        }
     } else {
         String::new()
     };
 
+    // C3 FIX: NEVER certify SAFE when coverage is incomplete (excluded formulas, bypassed
+    // structural defects, uncached formulas, or 0 compared formulas out of >0 total)!
+    let has_bypassed_defects = !preflight.defects.is_empty();
     let (verdict, recommendation) = if mismatch_count > 0 {
         (
             "USE_NO_RECALC".to_string(),
@@ -1613,14 +1899,35 @@ pub fn verify_file(path: &Path, tolerance: f64, max_mismatches: usize) -> Result
         (
             "CAUTION".to_string(),
             format!(
-                "Workbook has {total_formulas} formula(s) but 0 stored cached values on disk to compare against. Run `sheetforge recalc` or save cached values first."
+                "Incomplete verification: 0/{total_formulas} formula(s) could be compared against stored cached values{writer_note}{excl_note}. Cannot certify full native recalculation safety."
+            ),
+        )
+    } else if excluded_unparseable_formulas > 0 || has_bypassed_defects || uncached_formulas > 0 {
+        let mut caveats = Vec::new();
+        if excluded_unparseable_formulas > 0 {
+            caveats.push(format!("{excluded_unparseable_formulas} unparseable formula(s) excluded"));
+        }
+        if excluded_without_cache > 0 {
+            caveats.push(format!("{excluded_without_cache} excluded cell(s) had no stored cache (#VALUE!)"));
+        }
+        if uncached_formulas > 0 {
+            caveats.push(format!("{uncached_formulas} formula(s) lacked stored caches"));
+        }
+        if has_bypassed_defects && excluded_unparseable_formulas == 0 {
+            caveats.push(format!("{} structural workbook defect group(s) bypassed under --lenient", preflight.defects.len()));
+        }
+        (
+            "CAUTION".to_string(),
+            format!(
+                "Partial parity: {compared_formulas}/{total_formulas} formula(s) matched the stored values{writer_note} within {tolerance:e} (0 mismatches, max_abs_diff: {max_abs_diff:.3e}), but coverage is incomplete ({}). Review lenient_defects_bypassed before full recalculation.",
+                caveats.join("; ")
             ),
         )
     } else {
         (
             "SAFE".to_string(),
             format!(
-                "100% parity: {compared_formulas}/{compared_formulas} cached formula(s) matched the stored values{writer_note} within {tolerance:e} (exact: {exact_matches}, within_tol: {within_tolerance}, max_abs_diff: {max_abs_diff:.3e}{excl_note}). Safe for full native recalculation."
+                "100% parity: {compared_formulas}/{total_formulas} cached formula(s) matched the stored values{writer_note} within {tolerance:e} (exact: {exact_matches}, within_tol: {within_tolerance}, max_abs_diff: {max_abs_diff:.3e}). Safe for full native recalculation."
             ),
         )
     };
@@ -1639,6 +1946,7 @@ pub fn verify_file(path: &Path, tolerance: f64, max_mismatches: usize) -> Result
         mismatches: mismatch_count,
         uncached_formulas,
         excluded_unparseable_formulas,
+        excluded_without_cache,
         compat_warnings,
         max_abs_diff,
         max_rel_diff,
@@ -1714,6 +2022,7 @@ pub fn diff_files(path_a: &Path, path_b: &Path) -> Result<DiffReport> {
 }
 
 fn load_semantic_map(path: &Path) -> Result<BTreeMap<(String, u32, u32), (String, Option<String>)>> {
+    validate_xlsx_path_safety(path)?;
     let mut wb = open_workbook_auto(path)
         .with_context(|| format!("failed to open '{}'", path.display()))?;
     let mut out = BTreeMap::new();
@@ -1891,6 +2200,7 @@ fn build_render_grid(
     highlights: Option<&BTreeMap<(String, u32, u32), CellHighlight>>,
     prefs: RenderPrefs,
 ) -> Result<(RenderGrid, String, usize, usize, usize)> {
+    validate_xlsx_path_safety(path)?;
     let mut wb = open_workbook_auto(path)
         .with_context(|| format!("failed to open '{}'", path.display()))?;
     let sheet_names = wb.sheet_names().to_vec();
@@ -1960,7 +2270,7 @@ fn build_render_grid(
                 None => String::new(),
             };
             let is_number = matches!(raw, Some(Data::Int(_) | Data::Float(_)));
-            let is_error = matches!(raw, Some(Data::Error(_))) || is_error_str(&display);
+            let is_error = matches!(raw, Some(Data::Error(_)));
             let formula = forms
                 .as_ref()
                 .and_then(|fg| fg.get_value((r - 1, c - 1)))
@@ -2043,6 +2353,7 @@ pub fn convert_file(
     let in_ext = file_ext(input);
     let out_ext = file_ext(output);
 
+    validate_xlsx_path_safety(input)?;
     let mut wb = open_workbook_auto(input)
         .with_context(|| format!("failed to open '{}'", input.display()))?;
     let all_sheets = wb.sheet_names().to_vec();
@@ -2349,16 +2660,37 @@ struct SweepValue {
     literal: LiteralValue,
 }
 
-/// Parse an ISO calendar date `YYYY-MM-DD` into an Excel 1900-system serial number (with Lotus 1900 leap-year bug).
+/// Exact days in month for Gregorian calendar validation (M5).
+fn days_in_month(y: i32, m: u32) -> u32 {
+    let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => 0,
+    }
+}
+
+/// Parse a valid ISO calendar date `YYYY-MM-DD` into an Excel 1900-system serial number
+/// (with exact Lotus 1900 leap-year offset: `1900-01-01` = 1, `1900-02-28` = 59, `1900-03-01` = 61).
 fn parse_iso_date_to_excel_serial(s: &str) -> Option<f64> {
     let parts: Vec<&str> = s.split('-').collect();
-    if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 {
+    if parts.len() != 3
+        || parts[0].len() != 4
+        || parts[1].len() != 2
+        || parts[2].len() != 2
+        || !parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()))
+    {
         return None;
     }
     let y: i32 = parts[0].parse().ok()?;
     let m: u32 = parts[1].parse().ok()?;
     let d: u32 = parts[2].parse().ok()?;
-    if !(1900..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if !(1900..=9999).contains(&y) || !(1..=12).contains(&m) {
+        return None;
+    }
+    let max_d = days_in_month(y, m);
+    if d == 0 || d > max_d {
         return None;
     }
     // Howard Hinnant civil-from-days inverse: days since 1970-01-01
@@ -2369,12 +2701,50 @@ fn parse_iso_date_to_excel_serial(s: &str) -> Option<f64> {
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days_since_1970 = era * 146097 + (doe as i32) - 719468;
-    // 1970-01-01 is Excel serial 25569 (includes the fake 1900-02-29)
-    let serial = days_since_1970 + 25569;
+    // 1900-01-01 is days_since_1970 = -25567 -> serial 1; 1900-02-28 -> 59; 1900-03-01 -> 61 (Lotus bug)
+    let serial = if (y, m, d) < (1900, 3, 1) {
+        days_since_1970 + 25568
+    } else {
+        days_since_1970 + 25569
+    };
     if serial <= 0 {
         return None;
     }
     Some(serial as f64)
+}
+
+/// Split a comma-separated sweep RHS while respecting single/double quoted strings (M5).
+fn split_csv_preserving_quotes(rhs: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote: Option<char> = None;
+    let mut chars = rhs.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match in_quote {
+            Some(q) => {
+                cur.push(ch);
+                if ch == q {
+                    if chars.peek() == Some(&q) {
+                        cur.push(chars.next().unwrap());
+                    } else {
+                        in_quote = None;
+                    }
+                }
+            }
+            None => {
+                if ch == ',' {
+                    tokens.push(std::mem::take(&mut cur));
+                } else {
+                    if (ch == '"' || ch == '\'') && cur.trim().is_empty() {
+                        in_quote = Some(ch);
+                    }
+                    cur.push(ch);
+                }
+            }
+        }
+    }
+    tokens.push(cur);
+    tokens
 }
 
 fn parse_sweep_token(raw: &str) -> SweepValue {
@@ -2383,10 +2753,16 @@ fn parse_sweep_token(raw: &str) -> SweepValue {
     if ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
         && t.len() >= 2
     {
+        let q = t.chars().next().unwrap();
         let inner = &t[1..t.len() - 1];
+        let unescaped = if q == '"' {
+            inner.replace("\"\"", "\"")
+        } else {
+            inner.replace("''", "'")
+        };
         return SweepValue {
-            display: inner.to_string(),
-            literal: LiteralValue::Text(inner.to_string()),
+            display: unescaped.clone(),
+            literal: LiteralValue::Text(unescaped),
         };
     }
     if let Some(serial) = parse_iso_date_to_excel_serial(t) {
@@ -2426,9 +2802,9 @@ fn parse_input_sweep(spec: &str) -> Result<(Option<String>, u32, u32, Vec<SweepV
         .split_once('=')
         .ok_or_else(|| anyhow::anyhow!("invalid sweep '{spec}': expected Sheet!A1=v1,v2,v3"))?;
     let cref = parse_cell_ref(lhs)?;
-    let vals: Vec<SweepValue> = rhs
-        .split(',')
-        .map(parse_sweep_token)
+    let vals: Vec<SweepValue> = split_csv_preserving_quotes(rhs)
+        .into_iter()
+        .map(|tok| parse_sweep_token(&tok))
         .filter(|v| !v.display.is_empty())
         .collect();
     if vals.is_empty() {
@@ -2582,6 +2958,9 @@ pub fn goalseek_file(
         bail!("goalseek requires .xlsx/.xlsm (got '.{}')", file_ext(path));
     }
 
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        bail!("invalid --tolerance '{tolerance}': must be a finite number > 0");
+    }
     let (target_lhs, target_rhs) = target_spec
         .split_once('=')
         .ok_or_else(|| anyhow::anyhow!("invalid --target '{target_spec}': expected Sheet!A1=number"))?;
@@ -2590,6 +2969,9 @@ pub fn goalseek_file(
         .trim()
         .parse()
         .map_err(|_| anyhow::anyhow!("invalid numeric target value '{target_rhs}'"))?;
+    if !target_val.is_finite() {
+        bail!("invalid --target value '{target_rhs}': must be a finite number");
+    }
     let vary_ref = parse_cell_ref(vary_spec)?;
 
     let bytes = std::fs::read(path)
@@ -2698,14 +3080,25 @@ pub fn goalseek_file(
 
     let converged = best_f.abs() <= tolerance;
     let applied_output_path = if let Some(out) = apply_output {
-        wb.set_value(&v_sheet, vary_ref.row, vary_ref.col, LiteralValue::Number(best_x))
-            .map_err(|e| anyhow::anyhow!("set_value final: {e}"))?;
-        wb.evaluate_all()
-            .map_err(|e| anyhow::anyhow!("final evaluate failed: {e}"))?;
-        let preserved = wb
-            .to_preserved_xlsx_bytes()
-            .map_err(|e| anyhow::anyhow!("preserved save failed: {e}"))?;
-        atomic_write_bytes(out, &preserved.bytes)?;
+        if !converged {
+            bail!(
+                "goalseek did not converge (residual {best_f:.4e} > tolerance {tolerance:.4e}); refusing to write unconverged value to '{}'",
+                out.display()
+            );
+        }
+        // H8 FIX: Solve runs on a detached read-only workbook; persist cleanly through the
+        // full preserving `patch_file_with_options` path against the original workbook!
+        drop(wb);
+        let edit_spec = format!("{vary_label}={best_x}");
+        let in_place = out == path;
+        patch_file_with_options(
+            path,
+            &[edit_spec],
+            if in_place { None } else { Some(out) },
+            in_place,
+            false,
+            false,
+        )?;
         Some(out.display().to_string())
     } else {
         None
@@ -2790,9 +3183,14 @@ pub fn scenarios_file(path: &Path, spec: &ScenarioSpec) -> Result<ScenariosRepor
     let bytes = std::fs::read(path)
         .with_context(|| format!("failed to read '{}'", path.display()))?;
     let style_reg = StyleRegistry::from_xlsx_bytes(&bytes);
-    let xml_meta = parse_all_sheets_xml_meta(&bytes).unwrap_or_default();
 
-    let mut wb = open_preserving_extended(bytes, "failed to open workbook")?;
+    let (mut wb, preflight, _) = open_preserving_with_preflight(
+        &bytes,
+        "failed to open workbook",
+        is_lenient_mode(),
+        true,
+    )?;
+    let xml_meta = parse_all_sheets_xml_meta(&preflight.normalized_bytes).unwrap_or_default();
     let default_sheet = wb
         .sheet_names()
         .into_iter()
@@ -2826,6 +3224,12 @@ pub fn scenarios_file(path: &Path, spec: &ScenarioSpec) -> Result<ScenariosRepor
         }
         parsed_scenarios.push((sc.name.clone(), overrides));
     }
+
+    // M3 FIX: Detect whether ANY scenario overrides a formula cell; if so, evaluate each scenario
+    // on a fresh detached workbook instance so scenario order can NEVER leak destroyed formulas!
+    let any_input_is_formula = touched_inputs
+        .iter()
+        .any(|(sheet, r, c)| wb.get_formula(sheet, *r, *c).is_some());
 
     // Baseline evaluate + snapshot original values of every touched input cell
     wb.evaluate_all()
@@ -2883,24 +3287,48 @@ pub fn scenarios_file(path: &Path, spec: &ScenarioSpec) -> Result<ScenariosRepor
     }
 
     for (sc_name, overrides) in &parsed_scenarios {
-        // Reset all touched inputs back to baseline before applying this scenario
-        for ((sheet, r, c), orig) in &baseline_inputs {
-            wb.set_value(sheet, *r, *c, orig.clone())
-                .map_err(|e| anyhow::anyhow!("reset baseline {sheet}!{}: {e}", format_a1(*r, *c)))?;
+        if any_input_is_formula {
+            let mut sc_wb = Workbook::open_preserving(
+                preflight.normalized_bytes.clone(),
+                workbook_recalc_options(),
+            )
+            .map_err(|e| explain_recalc_err("failed to open workbook for scenario", e))?;
+            sc_wb.detach_preserving();
+            for (sheet, r, c, lit) in overrides {
+                sc_wb
+                    .set_value(sheet, *r, *c, lit.clone())
+                    .map_err(|e| anyhow::anyhow!("apply scenario '{sc_name}' {sheet}!{}: {e}", format_a1(*r, *c)))?;
+            }
+            sc_wb
+                .evaluate_all()
+                .map_err(|e| anyhow::anyhow!("evaluation failed in scenario '{sc_name}': {e}"))?;
+            let (fmt_out, raw_out) = read_outputs(&sc_wb);
+            results.push(ScenarioResultRow {
+                name: sc_name.clone(),
+                inputs_applied: overrides.len(),
+                formatted_outputs: fmt_out,
+                raw_outputs: raw_out,
+            });
+        } else {
+            // Fast incremental reset when all touched inputs are plain value cells
+            for ((sheet, r, c), orig) in &baseline_inputs {
+                wb.set_value(sheet, *r, *c, orig.clone())
+                    .map_err(|e| anyhow::anyhow!("reset baseline {sheet}!{}: {e}", format_a1(*r, *c)))?;
+            }
+            for (sheet, r, c, lit) in overrides {
+                wb.set_value(sheet, *r, *c, lit.clone())
+                    .map_err(|e| anyhow::anyhow!("apply scenario '{sc_name}' {sheet}!{}: {e}", format_a1(*r, *c)))?;
+            }
+            wb.evaluate_all()
+                .map_err(|e| anyhow::anyhow!("evaluation failed in scenario '{sc_name}': {e}"))?;
+            let (fmt_out, raw_out) = read_outputs(&wb);
+            results.push(ScenarioResultRow {
+                name: sc_name.clone(),
+                inputs_applied: overrides.len(),
+                formatted_outputs: fmt_out,
+                raw_outputs: raw_out,
+            });
         }
-        for (sheet, r, c, lit) in overrides {
-            wb.set_value(sheet, *r, *c, lit.clone())
-                .map_err(|e| anyhow::anyhow!("apply scenario '{sc_name}' {sheet}!{}: {e}", format_a1(*r, *c)))?;
-        }
-        wb.evaluate_all()
-            .map_err(|e| anyhow::anyhow!("evaluation failed in scenario '{sc_name}': {e}"))?;
-        let (fmt_out, raw_out) = read_outputs(&wb);
-        results.push(ScenarioResultRow {
-            name: sc_name.clone(),
-            inputs_applied: overrides.len(),
-            formatted_outputs: fmt_out,
-            raw_outputs: raw_out,
-        });
     }
 
     // Build clean Markdown table

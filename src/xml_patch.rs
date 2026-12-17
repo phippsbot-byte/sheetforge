@@ -51,6 +51,8 @@ pub struct PackageInventory {
     pub calc_props: Option<CalcPropsInfo>,
     #[serde(skip_serializing)]
     pub sheet_xml_paths: BTreeMap<String, String>,
+    #[serde(skip_serializing)]
+    pub sheet_order: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -65,6 +67,7 @@ pub struct PreservationReceipt {
 #[derive(Debug, Clone)]
 pub struct XmlCellMeta {
     pub cached_value: Option<String>,
+    pub cell_type: Option<String>,
     pub style_idx: Option<usize>,
 }
 
@@ -80,6 +83,7 @@ pub struct SheetXmlInfo {
 }
 
 pub fn inspect_zip_package(bytes: &[u8]) -> Result<PackageInventory> {
+    crate::ooxml_sanitize::validate_xlsx_zip_safety(bytes)?;
     let mut archive = ZipArchive::new(Cursor::new(bytes))
         .context("failed to open XLSX/XLSM as ZIP package")?;
 
@@ -112,16 +116,19 @@ pub fn inspect_zip_package(bytes: &[u8]) -> Result<PackageInventory> {
         }
     }
 
-    inv.sheet_xml_paths = map_sheet_names_to_paths(&mut archive)?;
-    enrich_workbook_metadata(&mut archive, &mut inv);
+    let mut total_expanded = 0u64;
+    inv.sheet_xml_paths = map_sheet_names_to_paths_budgeted(&mut archive, &mut total_expanded)?;
+    enrich_workbook_metadata(&mut archive, &mut inv, &mut total_expanded)?;
     Ok(inv)
 }
 
 fn enrich_workbook_metadata(
     archive: &mut ZipArchive<Cursor<&[u8]>>,
     inv: &mut PackageInventory,
-) {
-    if let Ok(wb_xml) = read_zip_string(archive, "xl/workbook.xml") {
+    total_expanded: &mut u64,
+) -> Result<()> {
+    if archive.by_name("xl/workbook.xml").is_ok() {
+        let wb_xml = read_zip_string_budgeted(archive, "xl/workbook.xml", total_expanded)?;
         let mut reader = Reader::from_str(&wb_xml);
         let mut buf = Vec::new();
         let mut in_defined_name = false;
@@ -141,6 +148,9 @@ fn enrich_workbook_metadata(
                                 b"state" => state = attr.unescape_value().ok().map(|s| s.into_owned()),
                                 _ => {}
                             }
+                        }
+                        if let Some(ref n) = sname {
+                            inv.sheet_order.push(n.clone());
                         }
                         if let (Some(n), Some(st)) = (sname, state)
                             && (st == "hidden" || st == "veryHidden")
@@ -163,6 +173,25 @@ fn enrich_workbook_metadata(
                     _ => {}
                 },
                 Ok(Event::Start(e)) => match e.local_name().as_ref() {
+                    b"sheet" => {
+                        let mut sname = None;
+                        let mut state = None;
+                        for attr in e.attributes().flatten() {
+                            match attr.key.as_ref() {
+                                b"name" => sname = attr.unescape_value().ok().map(|s| s.into_owned()),
+                                b"state" => state = attr.unescape_value().ok().map(|s| s.into_owned()),
+                                _ => {}
+                            }
+                        }
+                        if let Some(ref n) = sname {
+                            inv.sheet_order.push(n.clone());
+                        }
+                        if let (Some(n), Some(st)) = (sname, state)
+                            && (st == "hidden" || st == "veryHidden")
+                        {
+                            inv.hidden_sheets.push(format!("{n} ({st})"));
+                        }
+                    }
                     b"definedName" => {
                         in_defined_name = true;
                         cur_dn_name.clear();
@@ -182,22 +211,6 @@ fn enrich_workbook_metadata(
                                 }
                                 _ => {}
                             }
-                        }
-                    }
-                    b"sheet" => {
-                        let mut sname = None;
-                        let mut state = None;
-                        for attr in e.attributes().flatten() {
-                            match attr.key.as_ref() {
-                                b"name" => sname = attr.unescape_value().ok().map(|s| s.into_owned()),
-                                b"state" => state = attr.unescape_value().ok().map(|s| s.into_owned()),
-                                _ => {}
-                            }
-                        }
-                        if let (Some(n), Some(st)) = (sname, state)
-                            && (st == "hidden" || st == "veryHidden")
-                        {
-                            inv.hidden_sheets.push(format!("{n} ({st})"));
                         }
                     }
                     b"calcPr" => {
@@ -240,32 +253,37 @@ fn enrich_workbook_metadata(
     // Count <dataValidation> and <x14:dataValidation> across worksheets
     let sheet_paths: Vec<String> = inv.sheet_xml_paths.values().cloned().collect();
     for sp in sheet_paths {
-        if let Ok(xml) = read_zip_string(archive, &sp) {
-            inv.data_validations += xml.matches("<dataValidation ").count();
-            inv.data_validations += xml.matches("<x14:dataValidation").count();
-        }
+        let xml = read_zip_string_budgeted(archive, &sp, total_expanded)?;
+        inv.data_validations += xml.matches("<dataValidation ").count();
+        inv.data_validations += xml.matches("<x14:dataValidation").count();
     }
+    Ok(())
 }
 
-fn read_zip_string(archive: &mut ZipArchive<Cursor<&[u8]>>, path: &str) -> Result<String> {
-    let mut file = archive
-        .by_name(path)
-        .with_context(|| format!("missing ZIP part '{path}'"))?;
-    let mut s = String::new();
-    file.read_to_string(&mut s)?;
-    Ok(s)
-}
-
-pub(crate) fn map_sheet_names_to_paths(
+fn read_zip_string_budgeted(
     archive: &mut ZipArchive<Cursor<&[u8]>>,
+    path: &str,
+    total_expanded: &mut u64,
+) -> Result<String> {
+    let bytes = crate::ooxml_sanitize::read_zip_entry_bounded_bytes(archive, path, total_expanded)?;
+    String::from_utf8(bytes).with_context(|| format!("ZIP part '{path}' is not valid UTF-8"))
+}
+
+pub(crate) fn map_sheet_names_to_paths_budgeted(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    total_expanded: &mut u64,
 ) -> Result<BTreeMap<String, String>> {
     let mut result = BTreeMap::new();
-    let Ok(wb_xml) = read_zip_string(archive, "xl/workbook.xml") else {
+    let has_wb = archive.by_name("xl/workbook.xml").is_ok();
+    if !has_wb {
         return Ok(result);
-    };
-    let Ok(rels_xml) = read_zip_string(archive, "xl/_rels/workbook.xml.rels") else {
+    }
+    let wb_xml = read_zip_string_budgeted(archive, "xl/workbook.xml", total_expanded)?;
+    let has_rels = archive.by_name("xl/_rels/workbook.xml.rels").is_ok();
+    if !has_rels {
         return Ok(result);
-    };
+    }
+    let rels_xml = read_zip_string_budgeted(archive, "xl/_rels/workbook.xml.rels", total_expanded)?;
 
     // Parse rId -> Target
     let mut rid_to_target: HashMap<String, String> = HashMap::new();
@@ -297,7 +315,7 @@ pub(crate) fn map_sheet_names_to_paths(
                 }
             }
             Ok(Event::Eof) => break,
-            Err(_) => break,
+            Err(err) => bail!("malformed xl/_rels/workbook.xml.rels: {err}"),
             _ => {}
         }
         buf.clear();
@@ -328,7 +346,7 @@ pub(crate) fn map_sheet_names_to_paths(
                 }
             }
             Ok(Event::Eof) => break,
-            Err(_) => break,
+            Err(err) => bail!("malformed xl/workbook.xml: {err}"),
             _ => {}
         }
         buf.clear();
@@ -337,10 +355,42 @@ pub(crate) fn map_sheet_names_to_paths(
     Ok(result)
 }
 
-pub fn read_shared_strings(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Vec<String> {
-    let Ok(xml) = read_zip_string(archive, "xl/sharedStrings.xml") else {
-        return Vec::new();
-    };
+fn read_zip_entry_to_string_budgeted(
+    file: &mut zip::read::ZipFile<'_, Cursor<&[u8]>>,
+    name: &str,
+    total_expanded: &mut u64,
+) -> Result<String> {
+    let remaining = crate::ooxml_sanitize::MAX_TOTAL_EXPANDED_BYTES.saturating_sub(*total_expanded);
+    let cap = crate::ooxml_sanitize::MAX_ENTRY_EXPANDED_BYTES.min(remaining);
+    let mut out = Vec::new();
+    file.take(cap.saturating_add(1))
+        .read_to_end(&mut out)
+        .with_context(|| format!("failed reading ZIP entry '{name}'"))?;
+    let actual = out.len() as u64;
+    if actual > crate::ooxml_sanitize::MAX_ENTRY_EXPANDED_BYTES {
+        bail!(
+            "XLSX entry '{name}' actual expanded size exceeds limit ({} bytes)",
+            crate::ooxml_sanitize::MAX_ENTRY_EXPANDED_BYTES
+        );
+    }
+    *total_expanded = total_expanded.saturating_add(actual);
+    if *total_expanded > crate::ooxml_sanitize::MAX_TOTAL_EXPANDED_BYTES {
+        bail!(
+            "XLSX cumulative actual expanded size exceeds limit ({} bytes)",
+            crate::ooxml_sanitize::MAX_TOTAL_EXPANDED_BYTES
+        );
+    }
+    String::from_utf8(out).with_context(|| format!("non-UTF-8 XML in ZIP entry '{name}'"))
+}
+
+pub fn read_shared_strings_budgeted(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    total_expanded: &mut u64,
+) -> Result<Vec<String>> {
+    if archive.by_name("xl/sharedStrings.xml").is_err() {
+        return Ok(Vec::new());
+    }
+    let xml = read_zip_string_budgeted(archive, "xl/sharedStrings.xml", total_expanded)?;
     let mut strings = Vec::new();
     let mut reader = Reader::from_str(&xml);
     let mut buf = Vec::new();
@@ -371,35 +421,38 @@ pub fn read_shared_strings(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Vec<Strin
                 _ => {}
             },
             Ok(Event::Eof) => break,
-            Err(_) => break,
+            Err(err) => bail!("malformed xl/sharedStrings.xml: {err}"),
             _ => {}
         }
         buf.clear();
     }
-    strings
+    Ok(strings)
 }
 
 pub fn parse_all_sheets_xml_meta(bytes: &[u8]) -> Result<BTreeMap<String, SheetXmlInfo>> {
+    crate::ooxml_sanitize::validate_xlsx_zip_safety(bytes)?;
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-    let sheet_paths = map_sheet_names_to_paths(&mut archive)?;
-    let shared_strings = read_shared_strings(&mut archive);
+    let mut total_expanded = 0u64;
+    let sheet_paths = map_sheet_names_to_paths_budgeted(&mut archive, &mut total_expanded)?;
+    let shared_strings = read_shared_strings_budgeted(&mut archive, &mut total_expanded)?;
     let mut out = BTreeMap::new();
 
     for (sheet_name, path) in sheet_paths {
-        let Ok(xml) = read_zip_string(&mut archive, &path) else {
-            continue;
-        };
-        let info = parse_sheet_xml(&xml, &shared_strings);
+        let xml = read_zip_string_budgeted(&mut archive, &path, &mut total_expanded)?;
+        let info = parse_sheet_xml(&xml, &shared_strings)
+            .with_context(|| format!("malformed worksheet XML in '{path}'"))?;
         out.insert(sheet_name, info);
     }
     Ok(out)
 }
 
-fn parse_sheet_xml(xml: &str, shared_strings: &[String]) -> SheetXmlInfo {
+fn parse_sheet_xml(xml: &str, shared_strings: &[String]) -> Result<SheetXmlInfo> {
     let mut info = SheetXmlInfo::default();
     let mut reader = Reader::from_str(xml);
     let mut buf = Vec::new();
 
+    let mut cur_row_num: u32 = 0;
+    let mut cur_col_num: u32 = 0;
     let mut cur_coord: Option<(u32, u32)> = None;
     let mut cur_type: Option<String> = None;
     let mut cur_style: Option<usize> = None;
@@ -408,6 +461,7 @@ fn parse_sheet_xml(xml: &str, shared_strings: &[String]) -> SheetXmlInfo {
     let mut in_f = false;
     let mut in_v = false;
     let mut in_is_t = false;
+    let mut open_depth: usize = 0;
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -441,6 +495,18 @@ fn parse_sheet_xml(xml: &str, shared_strings: &[String]) -> SheetXmlInfo {
                             info.merged_ranges.push((r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)));
                         }
                     }
+                } else if name.as_ref() == b"row" {
+                    let mut r_idx = None;
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == b"r" {
+                            r_idx = attr
+                                .unescape_value()
+                                .ok()
+                                .and_then(|s| s.parse::<u32>().ok());
+                        }
+                    }
+                    cur_row_num = r_idx.unwrap_or_else(|| cur_row_num.saturating_add(1));
+                    cur_col_num = 0;
                 } else if name.as_ref() == b"c" {
                     let mut coord = None;
                     let mut style = None;
@@ -463,15 +529,31 @@ fn parse_sheet_xml(xml: &str, shared_strings: &[String]) -> SheetXmlInfo {
                             _ => {}
                         }
                     }
-                    if let (Some(c), Some(s)) = (coord, style) {
-                        info.cells.entry(c).or_insert(XmlCellMeta {
+                    let resolved_coord = match coord {
+                        Some((r, c)) => {
+                            cur_col_num = c;
+                            (r, c)
+                        }
+                        None => {
+                            cur_col_num = cur_col_num.saturating_add(1);
+                            (cur_row_num.max(1), cur_col_num)
+                        }
+                    };
+                    if let Some(s) = style {
+                        info.cells.entry(resolved_coord).or_insert(XmlCellMeta {
                             cached_value: None,
+                            cell_type: None,
                             style_idx: Some(s),
                         });
                     }
+                } else if name.as_ref() == b"f" && cur_coord.is_some() {
+                    cur_formula = Some(String::new());
+                } else if name.as_ref() == b"v" && cur_coord.is_some() {
+                    cur_val = Some(String::new());
                 }
             }
             Ok(Event::Start(e)) => {
+                open_depth += 1;
                 let name = e.local_name();
                 match name.as_ref() {
                     b"row" => {
@@ -494,14 +576,16 @@ fn parse_sheet_xml(xml: &str, shared_strings: &[String]) -> SheetXmlInfo {
                                 _ => {}
                             }
                         }
-                        if let (Some(r), Some(h)) = (r_idx, ht)
+                        cur_row_num = r_idx.unwrap_or_else(|| cur_row_num.saturating_add(1));
+                        cur_col_num = 0;
+                        if let Some(h) = ht
                             && h > 0.0
                         {
-                            info.row_heights.insert(r, h);
+                            info.row_heights.insert(cur_row_num, h);
                         }
                     }
                     b"c" => {
-                        cur_coord = None;
+                        let mut explicit_coord = None;
                         cur_type = None;
                         cur_style = None;
                         cur_formula = None;
@@ -512,7 +596,7 @@ fn parse_sheet_xml(xml: &str, shared_strings: &[String]) -> SheetXmlInfo {
                                     if let Ok(v) = attr.unescape_value()
                                         && let Ok(coords) = parse_a1_coords(&v)
                                     {
-                                        cur_coord = Some(coords);
+                                        explicit_coord = Some(coords);
                                     }
                                 }
                                 b"t" => {
@@ -530,6 +614,16 @@ fn parse_sheet_xml(xml: &str, shared_strings: &[String]) -> SheetXmlInfo {
                                 _ => {}
                             }
                         }
+                        cur_coord = Some(match explicit_coord {
+                            Some((r, c)) => {
+                                cur_col_num = c;
+                                (r, c)
+                            }
+                            None => {
+                                cur_col_num = cur_col_num.saturating_add(1);
+                                (cur_row_num.max(1), cur_col_num)
+                            }
+                        });
                     }
                     b"f" if cur_coord.is_some() => {
                         in_f = true;
@@ -562,6 +656,7 @@ fn parse_sheet_xml(xml: &str, shared_strings: &[String]) -> SheetXmlInfo {
                 }
             }
             Ok(Event::End(e)) => {
+                open_depth = open_depth.saturating_sub(1);
                 let name = e.local_name();
                 match name.as_ref() {
                     b"f" => in_f = false,
@@ -580,23 +675,28 @@ fn parse_sheet_xml(xml: &str, shared_strings: &[String]) -> SheetXmlInfo {
                                 coord,
                                 XmlCellMeta {
                                     cached_value: resolved_val,
+                                    cell_type: cur_type.take(),
                                     style_idx: cur_style.take(),
                                 },
                             );
-                            let _ = (cur_formula.take(), cur_type.take());
+                            let _ = cur_formula.take();
                         }
                     }
                     _ => {}
                 }
             }
             Ok(Event::Eof) => break,
-            Err(_) => break,
+            Err(err) => bail!("XML parse error: {err}"),
             _ => {}
         }
         buf.clear();
     }
 
-    info
+    if open_depth != 0 {
+        bail!("truncated worksheet XML ({open_depth} unclosed element(s) at EOF)");
+    }
+
+    Ok(info)
 }
 
 fn xml_escape(s: &str) -> String {
@@ -636,21 +736,19 @@ pub fn inject_raw_edits_lossless(
         return Ok(bytes.to_vec());
     }
 
-    let inv = inspect_zip_package(bytes)?;
+    crate::ooxml_sanitize::validate_xlsx_zip_safety(bytes)?;
+    let mut total_expanded = 0u64;
+    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+    let sheet_paths = map_sheet_names_to_paths_budgeted(&mut archive, &mut total_expanded)?;
     let mut edits_by_path: BTreeMap<String, Vec<&RawXmlEdit>> = BTreeMap::new();
-    let mut any_formula = false;
 
     for e in edits {
-        let Some(path) = inv.sheet_xml_paths.get(&e.sheet) else {
+        let Some(path) = sheet_paths.get(&e.sheet) else {
             bail!("sheet '{}' not found in workbook package", e.sheet);
         };
-        if matches!(e.value, RawXmlValue::Formula(_)) {
-            any_formula = true;
-        }
         edits_by_path.entry(path.clone()).or_default().push(e);
     }
 
-    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
     let mut out_buf = Vec::with_capacity(bytes.len() + 4096);
     {
         let mut writer = ZipWriter::new(Cursor::new(&mut out_buf));
@@ -662,8 +760,7 @@ pub fn inject_raw_edits_lossless(
             let name = file.name().to_string();
 
             if let Some(sheet_edits) = edits_by_path.get(&name) {
-                let mut xml = String::new();
-                file.read_to_string(&mut xml)?;
+                let xml = read_zip_entry_to_string_budgeted(&mut file, &name, &mut total_expanded)?;
                 let mut current = xml;
                 for ed in sheet_edits {
                     let a1 = format_a1(ed.row, ed.col);
@@ -675,14 +772,13 @@ pub fn inject_raw_edits_lossless(
                 writer.start_file(&name, options)?;
                 writer.write_all(current.as_bytes())?;
             } else if mark_full_calc_on_load && name == "xl/workbook.xml" {
-                let mut xml = String::new();
-                file.read_to_string(&mut xml)?;
+                let xml = read_zip_entry_to_string_budgeted(&mut file, &name, &mut total_expanded)?;
                 let updated = set_full_calc_on_load(&xml);
                 writer.start_file(&name, options)?;
                 writer.write_all(updated.as_bytes())?;
-            } else if any_formula && name == "xl/calcChain.xml" {
-                continue;
             } else {
+                // Keep xl/calcChain.xml intact so untouched legacy formulas never lose their
+                // Excel legacy implicit-intersection evidence when unrelated formulas are edited!
                 writer.raw_copy_file(file)?;
             }
         }
@@ -693,37 +789,90 @@ pub fn inject_raw_edits_lossless(
 }
 
 fn set_full_calc_on_load(wb_xml: &str) -> String {
-    if let Some(pos) = wb_xml.find("<calcPr") {
-        let Some(gt_rel) = wb_xml[pos..].find('>') else {
-            return wb_xml.to_string();
-        };
-        let end = pos + gt_rel;
-        let tag = &wb_xml[pos..=end];
-        if tag.contains("fullCalcOnLoad=\"1\"") {
-            return wb_xml.to_string();
+    let mut reader = Reader::from_str(wb_xml);
+    let mut calc_pr_match: Option<(usize, usize, String, bool, Vec<(String, String)>)> = None;
+    let mut wb_close_start: Option<(usize, String)> = None;
+
+    loop {
+        let pos_before = reader.buffer_position() as usize;
+        match reader.read_event() {
+            Ok(Event::Empty(ref e)) => {
+                let pos_after = reader.buffer_position() as usize;
+                let tag_start = event_tag_start_xml(wb_xml, pos_before);
+                if e.local_name().as_ref() == b"calcPr" {
+                    let qname = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                    let mut attrs = Vec::new();
+                    for attr in e.attributes().flatten() {
+                        if let Ok(v) = attr.unescape_value() {
+                            let k = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+                            attrs.push((k, v.into_owned()));
+                        }
+                    }
+                    calc_pr_match = Some((tag_start, pos_after, qname, true, attrs));
+                    break;
+                }
+            }
+            Ok(Event::Start(ref e)) => {
+                let pos_after = reader.buffer_position() as usize;
+                let tag_start = event_tag_start_xml(wb_xml, pos_before);
+                if e.local_name().as_ref() == b"calcPr" {
+                    let qname = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                    let mut attrs = Vec::new();
+                    for attr in e.attributes().flatten() {
+                        if let Ok(v) = attr.unescape_value() {
+                            let k = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+                            attrs.push((k, v.into_owned()));
+                        }
+                    }
+                    calc_pr_match = Some((tag_start, pos_after, qname, false, attrs));
+                    break;
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                if e.local_name().as_ref() == b"workbook" {
+                    let end_start = event_tag_start_xml(wb_xml, pos_before);
+                    let qname = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                    let pfx = qname
+                        .split_once(':')
+                        .map(|(p, _)| format!("{p}:"))
+                        .unwrap_or_default();
+                    wb_close_start = Some((end_start, pfx));
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
         }
-        let new_tag = if let Some(existing) = extract_attr(tag, "fullCalcOnLoad") {
-            tag.replacen(
-                &format!("fullCalcOnLoad=\"{existing}\""),
-                "fullCalcOnLoad=\"1\"",
-                1,
-            )
-        } else if let Some(prefix) = tag.strip_suffix("/>") {
-            format!("{prefix} fullCalcOnLoad=\"1\"/>")
-        } else if let Some(prefix) = tag.strip_suffix('>') {
-            format!("{prefix} fullCalcOnLoad=\"1\">")
+    }
+
+    if let Some((start, end, qname, is_empty, mut attrs)) = calc_pr_match {
+        let mut found = false;
+        for (k, v) in &mut attrs {
+            if k == "fullCalcOnLoad" {
+                *v = "1".to_string();
+                found = true;
+            }
+        }
+        if !found {
+            attrs.push(("fullCalcOnLoad".to_string(), "1".to_string()));
+        }
+        let mut new_tag = format!("<{qname}");
+        for (k, v) in &attrs {
+            new_tag.push_str(&format!(" {k}=\"{}\"", xml_escape(v)));
+        }
+        if is_empty {
+            new_tag.push_str("/>");
         } else {
-            tag.to_string()
-        };
+            new_tag.push('>');
+        }
         let mut out = String::with_capacity(wb_xml.len() + 24);
-        out.push_str(&wb_xml[..pos]);
+        out.push_str(&wb_xml[..start]);
         out.push_str(&new_tag);
-        out.push_str(&wb_xml[end + 1..]);
+        out.push_str(&wb_xml[end..]);
         out
-    } else if let Some(close) = wb_xml.rfind("</workbook>") {
+    } else if let Some((close, pfx)) = wb_close_start {
         let mut out = String::with_capacity(wb_xml.len() + 48);
         out.push_str(&wb_xml[..close]);
-        out.push_str(r#"<calcPr calcId="191029" fullCalcOnLoad="1"/>"#);
+        out.push_str(&format!("<{pfx}calcPr calcId=\"191029\" fullCalcOnLoad=\"1\"/>"));
         out.push_str(&wb_xml[close..]);
         out
     } else {
@@ -731,7 +880,12 @@ fn set_full_calc_on_load(wb_xml: &str) -> String {
     }
 }
 
-fn format_raw_cell_xml(a1: &str, style_attr: &str, val: &RawXmlValue) -> String {
+fn format_raw_cell_xml_with_prefix(
+    a1: &str,
+    pfx: &str,
+    preserved_attrs: &str,
+    val: &RawXmlValue,
+) -> String {
     match val {
         RawXmlValue::Number(n) => {
             let ns = if n.fract() == 0.0 && n.abs() < 1e15 {
@@ -739,27 +893,26 @@ fn format_raw_cell_xml(a1: &str, style_attr: &str, val: &RawXmlValue) -> String 
             } else {
                 format!("{n}")
             };
-            format!("<c r=\"{a1}\"{style_attr}><v>{ns}</v></c>")
+            format!("<{pfx}c r=\"{a1}\"{preserved_attrs}><{pfx}v>{ns}</{pfx}v></{pfx}c>")
         }
         RawXmlValue::Text(s) => {
             let esc = xml_escape(s);
-            format!("<c r=\"{a1}\"{style_attr} t=\"inlineStr\"><is><t>{esc}</t></is></c>")
+            format!(
+                "<{pfx}c r=\"{a1}\"{preserved_attrs} t=\"inlineStr\"><{pfx}is><{pfx}t>{esc}</{pfx}t></{pfx}is></{pfx}c>"
+            )
         }
         RawXmlValue::Bool(b) => {
             let bv = if *b { "1" } else { "0" };
-            format!("<c r=\"{a1}\"{style_attr} t=\"b\"><v>{bv}</v></c>")
+            format!("<{pfx}c r=\"{a1}\"{preserved_attrs} t=\"b\"><{pfx}v>{bv}</{pfx}v></{pfx}c>")
         }
         RawXmlValue::Formula(f) => {
             let clean = f.strip_prefix('=').unwrap_or(f);
             let esc = xml_escape(clean);
-            format!("<c r=\"{a1}\"{style_attr}><f>{esc}</f></c>")
+            format!("<{pfx}c r=\"{a1}\"{preserved_attrs}><{pfx}f>{esc}</{pfx}f></{pfx}c>")
         }
         RawXmlValue::Clear => {
-            if style_attr.is_empty() {
-                String::new()
-            } else {
-                format!("<c r=\"{a1}\"{style_attr}/>")
-            }
+            // Always keep an explicit empty `<c r="A1"/>` so implicit-coordinate followers NEVER shift left!
+            format!("<{pfx}c r=\"{a1}\"{preserved_attrs}/>")
         }
     }
 }
@@ -771,211 +924,7 @@ fn upsert_raw_cell_in_sheet_xml(
     a1: &str,
     val: &RawXmlValue,
 ) -> Result<String> {
-    let marker = format!("r=\"{a1}\"");
-
-    // Case 1: existing cell
-    if let Some(pos) = xml.find(&marker) {
-        let c_start = xml[..pos]
-            .rfind("<c ")
-            .or_else(|| xml[..pos].rfind("<c\t"))
-            .ok_or_else(|| anyhow::anyhow!("malformed cell tag for {a1}"))?;
-        let tag_end = xml[c_start..]
-            .find('>')
-            .ok_or_else(|| anyhow::anyhow!("unterminated <c> tag for {a1}"))?
-            + c_start;
-        let open_tag = &xml[c_start..=tag_end];
-        let style_attr = extract_attr(open_tag, "s")
-            .map(|s| format!(" s=\"{s}\""))
-            .unwrap_or_default();
-
-        let cell_end = if open_tag.ends_with("/>") {
-            tag_end + 1
-        } else {
-            let close_rel = xml[tag_end + 1..]
-                .find("</c>")
-                .ok_or_else(|| anyhow::anyhow!("unterminated </c> for {a1}"))?;
-            tag_end + 1 + close_rel + 4
-        };
-
-        let replacement = format_raw_cell_xml(a1, &style_attr, val);
-        let mut out = String::with_capacity(xml.len() + replacement.len());
-        out.push_str(&xml[..c_start]);
-        out.push_str(&replacement);
-        out.push_str(&xml[cell_end..]);
-        return Ok(out);
-    }
-
-    if matches!(val, RawXmlValue::Clear) {
-        return Ok(xml.to_string());
-    }
-
-    let new_cell = format_raw_cell_xml(a1, "", val);
-
-    // Case 2: row exists
-    let row_marker = format!("<row r=\"{row}\"");
-    if let Some(row_start) = xml.find(&row_marker) {
-        let row_tag_end = xml[row_start..]
-            .find('>')
-            .ok_or_else(|| anyhow::anyhow!("unterminated <row> tag for row {row}"))?
-            + row_start;
-        if xml[row_start..=row_tag_end].ends_with("/>") {
-            let open_without_slash = &xml[row_start..row_tag_end - 1];
-            let mut out = String::with_capacity(xml.len() + new_cell.len() + 16);
-            out.push_str(&xml[..row_start]);
-            out.push_str(open_without_slash);
-            out.push('>');
-            out.push_str(&new_cell);
-            out.push_str("</row>");
-            out.push_str(&xml[row_tag_end + 1..]);
-            return Ok(out);
-        }
-
-        let row_close_rel = xml[row_tag_end + 1..]
-            .find("</row>")
-            .ok_or_else(|| anyhow::anyhow!("unterminated </row> for row {row}"))?;
-        let row_close = row_tag_end + 1 + row_close_rel;
-        let row_body = &xml[row_tag_end + 1..row_close];
-
-        let mut insert_offset = row_body.len();
-        let mut scan = 0;
-        while let Some(rel) = row_body[scan..].find("<c ") {
-            let abs = scan + rel;
-            if let Some(gt) = row_body[abs..].find('>') {
-                let tag = &row_body[abs..=abs + gt];
-                if let Some(existing_r) = extract_attr(tag, "r")
-                    && let Ok((_, existing_col)) = parse_a1_coords(&existing_r)
-                    && existing_col > col
-                {
-                    insert_offset = abs;
-                    break;
-                }
-                scan = abs + gt + 1;
-            } else {
-                break;
-            }
-        }
-
-        let split_at = row_tag_end + 1 + insert_offset;
-        let mut out = String::with_capacity(xml.len() + new_cell.len());
-        out.push_str(&xml[..split_at]);
-        out.push_str(&new_cell);
-        out.push_str(&xml[split_at..]);
-        return Ok(out);
-    }
-
-    // Case 3: insert new row in sorted order
-    let new_row = format!("<row r=\"{row}\">{new_cell}</row>");
-    if let Some(sd_empty) = xml.find("<sheetData/>") {
-        let mut out = String::with_capacity(xml.len() + new_row.len() + 32);
-        out.push_str(&xml[..sd_empty]);
-        out.push_str("<sheetData>");
-        out.push_str(&new_row);
-        out.push_str("</sheetData>");
-        out.push_str(&xml[sd_empty + "<sheetData/>".len()..]);
-        return Ok(out);
-    }
-
-    let sd_open = xml
-        .find("<sheetData>")
-        .ok_or_else(|| anyhow::anyhow!("missing <sheetData> in worksheet XML"))?;
-    let sd_body_start = sd_open + "<sheetData>".len();
-    let sd_close = xml[sd_body_start..]
-        .find("</sheetData>")
-        .ok_or_else(|| anyhow::anyhow!("missing </sheetData> in worksheet XML"))?
-        + sd_body_start;
-    let sd_body = &xml[sd_body_start..sd_close];
-
-    let mut insert_offset = sd_body.len();
-    let mut scan = 0;
-    while let Some(rel) = sd_body[scan..].find("<row ") {
-        let abs = scan + rel;
-        if let Some(gt) = sd_body[abs..].find('>') {
-            let tag = &sd_body[abs..=abs + gt];
-            if let Some(existing_r) = extract_attr(tag, "r")
-                && let Ok(existing_row) = existing_r.parse::<u32>()
-                && existing_row > row
-            {
-                insert_offset = abs;
-                break;
-            }
-            scan = abs + gt + 1;
-        } else {
-            break;
-        }
-    }
-
-    let split_at = sd_body_start + insert_offset;
-    let mut out = String::with_capacity(xml.len() + new_row.len());
-    out.push_str(&xml[..split_at]);
-    out.push_str(&new_row);
-    out.push_str(&xml[split_at..]);
-    Ok(out)
-}
-
-/// Surgically inject or replace formula cells inside worksheet XML parts while copying every
-/// untouched ZIP entry byte-for-byte via `raw_copy_file`.
-pub fn inject_formula_edits_lossless(
-    bytes: &[u8],
-    edits: &[(String, u32, u32, String)],
-) -> Result<Vec<u8>> {
-    if edits.is_empty() {
-        return Ok(bytes.to_vec());
-    }
-
-    let inv = inspect_zip_package(bytes)?;
-    let mut edits_by_path: BTreeMap<String, Vec<(u32, u32, String)>> = BTreeMap::new();
-
-    for (sheet, row, col, formula) in edits {
-        let Some(path) = inv.sheet_xml_paths.get(sheet) else {
-            bail!("sheet '{sheet}' not found in workbook package");
-        };
-        let clean_formula = formula.strip_prefix('=').unwrap_or(formula).to_string();
-        edits_by_path
-            .entry(path.clone())
-            .or_default()
-            .push((*row, *col, clean_formula));
-    }
-
-    let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-    let mut out_buf = Vec::with_capacity(bytes.len() + 4096);
-    {
-        let mut writer = ZipWriter::new(Cursor::new(&mut out_buf));
-        for i in 0..archive.len() {
-            let mut file = archive.by_index(i)?;
-            let name = file.name().to_string();
-            if let Some(sheet_edits) = edits_by_path.get(&name) {
-                let mut xml = String::new();
-                file.read_to_string(&mut xml)?;
-                let patched = patch_worksheet_xml_formulas(&xml, sheet_edits)?;
-                let options = SimpleFileOptions::default()
-                    .compression_method(zip::CompressionMethod::Deflated);
-                writer.start_file(&name, options)?;
-                writer.write_all(patched.as_bytes())?;
-            } else if name == "xl/calcChain.xml" {
-                // Drop stale calcChain so Excel rebuilds it cleanly without warning on new formulas
-                continue;
-            } else {
-                writer.raw_copy_file(file)?;
-            }
-        }
-        writer.finish()?;
-    }
-
-    Ok(out_buf)
-}
-
-fn patch_worksheet_xml_formulas(
-    xml: &str,
-    edits: &[(u32, u32, String)],
-) -> Result<String> {
-    let mut current = xml.to_string();
-    for (row, col, formula) in edits {
-        let a1 = format_a1(*row, *col);
-        let escaped_f = xml_escape(formula);
-        current = upsert_cell_formula_in_sheet_xml(&current, *row, *col, &a1, &escaped_f)?;
-        current = expand_dimension_ref(&current, *row, *col);
-    }
-    Ok(current)
+    upsert_cell_span_based(xml, row, col, a1, val)
 }
 
 fn expand_dimension_ref(xml: &str, row: u32, col: u32) -> String {
@@ -1021,97 +970,341 @@ fn expand_dimension_ref(xml: &str, row: u32, col: u32) -> String {
     out
 }
 
-fn upsert_cell_formula_in_sheet_xml(
+fn event_tag_start_xml(xml: &str, pos_before: usize) -> usize {
+    if xml.as_bytes().get(pos_before) == Some(&b'<') {
+        pos_before
+    } else {
+        xml[..pos_before.min(xml.len())]
+            .rfind('<')
+            .unwrap_or(pos_before)
+    }
+}
+
+fn collect_preserved_cell_attrs(e: &quick_xml::events::BytesStart<'_>) -> String {
+    let mut out = String::new();
+    for attr in e.attributes().flatten() {
+        let k = attr.key.as_ref();
+        if k == b"s" || k == b"xmlns" || k.starts_with(b"xmlns:") {
+            if let Ok(v) = attr.unescape_value() {
+                let k_str = String::from_utf8_lossy(k);
+                let v_esc = xml_escape(&v);
+                out.push_str(&format!(" {k_str}=\"{v_esc}\""));
+            }
+        }
+    }
+    out
+}
+
+/// Unified `quick-xml` span-based cell upserter shared by BOTH normal formula injection AND
+/// `--no-recalc` surgical patching!
+/// Handles arbitrary attribute order (`<row ht="12" r="1">`), multiline tags (`<row\n r="1">`),
+/// single-quoted `r='A1'`, namespace prefixes (`<x:row>`), cell-local `xmlns:*` declarations,
+/// implicit coordinates, duplicate rows (always targeting the LAST/winning row), and truncated XML.
+fn upsert_cell_span_based(
     xml: &str,
     row: u32,
     col: u32,
     a1: &str,
-    escaped_formula: &str,
+    val: &RawXmlValue,
 ) -> Result<String> {
-    let marker = format!("r=\"{a1}\"");
+    let mut reader = Reader::from_str(xml);
 
-    // Case 1: existing cell <c ... r="A1" ...>...</c> or <c ... r="A1" .../>
-    if let Some(pos) = xml.find(&marker) {
-        // Walk backwards to find '<c '
-        let c_start = xml[..pos]
-            .rfind("<c ")
-            .or_else(|| xml[..pos].rfind("<c\t"))
-            .ok_or_else(|| anyhow::anyhow!("malformed cell tag for {a1}"))?;
-        let tag_end = xml[c_start..]
-            .find('>')
-            .ok_or_else(|| anyhow::anyhow!("unterminated <c> tag for {a1}"))?
-            + c_start;
-        let open_tag = &xml[c_start..=tag_end];
-        let style_attr = extract_attr(open_tag, "s")
-            .map(|s| format!(" s=\"{s}\""))
-            .unwrap_or_default();
+    let mut cur_row_num: u32 = 0;
+    let mut cur_col_num: u32 = 0;
+    let mut in_target_row = false;
+    let mut target_row_open_end: Option<usize> = None;
+    let mut target_row_start: Option<usize> = None;
+    let mut target_row_is_empty = false;
+    let mut target_row_close_start: Option<usize> = None;
+    let mut target_row_prefix = String::new();
+    let mut cell_insert_pos: Option<usize> = None;
 
-        let cell_end = if open_tag.ends_with("/>") {
-            tag_end + 1
-        } else {
-            let close_rel = xml[tag_end + 1..]
-                .find("</c>")
-                .ok_or_else(|| anyhow::anyhow!("unterminated </c> for {a1}"))?;
-            tag_end + 1 + close_rel + 4
-        };
+    let mut cur_cell_start: Option<usize> = None;
+    let mut cur_cell_coord: Option<(u32, u32)> = None;
+    let mut cur_cell_preserved_attrs = String::new();
+    let mut cur_cell_prefix = String::new();
+    let mut cur_cell_shared_anchor_si: Option<u32> = None;
+    let mut matched_cell: Option<(usize, usize, String, String, Option<u32>)> = None;
+    let mut shared_si_counts: HashMap<u32, usize> = HashMap::new();
 
-        let replacement = format!("<c r=\"{a1}\"{style_attr}><f>{escaped_formula}</f></c>");
+    let mut sd_open_end: Option<usize> = None;
+    let mut sd_empty_span: Option<(usize, usize, String)> = None;
+    let mut sd_close_start: Option<usize> = None;
+    let mut row_insert_pos: Option<usize> = None;
+    let mut sheet_prefix = String::new();
+
+    loop {
+        let pos_before = reader.buffer_position() as usize;
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => {
+                let pos_after = reader.buffer_position() as usize;
+                let tag_start = event_tag_start_xml(xml, pos_before);
+                let qname = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let prefix = qname
+                    .split_once(':')
+                    .map(|(p, _)| format!("{p}:"))
+                    .unwrap_or_default();
+                let local = e.local_name();
+                match local.as_ref() {
+                    b"sheetData" => {
+                        sd_open_end = Some(pos_after);
+                        sheet_prefix = prefix;
+                    }
+                    b"row" => {
+                        let mut r_idx = None;
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"r" {
+                                r_idx = attr
+                                    .unescape_value()
+                                    .ok()
+                                    .and_then(|s| s.parse::<u32>().ok());
+                            }
+                        }
+                        cur_row_num = r_idx.unwrap_or_else(|| cur_row_num.saturating_add(1));
+                        cur_col_num = 0;
+                        if cur_row_num == row {
+                            // Always target the LAST (winning) row on duplicate rows!
+                            in_target_row = true;
+                            target_row_start = Some(tag_start);
+                            target_row_open_end = Some(pos_after);
+                            target_row_is_empty = false;
+                            target_row_close_start = None;
+                            target_row_prefix = prefix;
+                            cell_insert_pos = None;
+                            matched_cell = None;
+                        } else if cur_row_num > row && row_insert_pos.is_none() {
+                            row_insert_pos = Some(tag_start);
+                        }
+                    }
+                    b"c" => {
+                        let mut explicit_coord = None;
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"r"
+                                && let Ok(v) = attr.unescape_value()
+                                && let Ok(coords) = parse_a1_coords(&v)
+                            {
+                                explicit_coord = Some(coords);
+                            }
+                        }
+                        let (cr, cc) = match explicit_coord {
+                            Some((r, c)) => {
+                                cur_col_num = c;
+                                (r, c)
+                            }
+                            None => {
+                                cur_col_num = cur_col_num.saturating_add(1);
+                                (cur_row_num.max(1), cur_col_num)
+                            }
+                        };
+                        if in_target_row && cc > col && cell_insert_pos.is_none() {
+                            cell_insert_pos = Some(tag_start);
+                        }
+                        cur_cell_start = Some(tag_start);
+                        cur_cell_coord = Some((cr, cc));
+                        cur_cell_preserved_attrs = collect_preserved_cell_attrs(e);
+                        cur_cell_prefix = prefix;
+                        cur_cell_shared_anchor_si = None;
+                    }
+                    b"f" if cur_cell_start.is_some() => {
+                        let mut is_shared = false;
+                        let mut has_ref = false;
+                        let mut si_val = None;
+                        for attr in e.attributes().flatten() {
+                            match attr.key.as_ref() {
+                                b"t" => is_shared = attr.unescape_value().ok().as_deref() == Some("shared"),
+                                b"ref" => has_ref = true,
+                                b"si" => si_val = attr.unescape_value().ok().and_then(|s| s.trim().parse::<u32>().ok()),
+                                _ => {}
+                            }
+                        }
+                        if is_shared && let Some(si) = si_val {
+                            *shared_si_counts.entry(si).or_insert(0) += 1;
+                            if has_ref {
+                                cur_cell_shared_anchor_si = Some(si);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                let pos_after = reader.buffer_position() as usize;
+                let tag_start = event_tag_start_xml(xml, pos_before);
+                let qname = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let prefix = qname
+                    .split_once(':')
+                    .map(|(p, _)| format!("{p}:"))
+                    .unwrap_or_default();
+                let local = e.local_name();
+                match local.as_ref() {
+                    b"sheetData" => {
+                        sd_empty_span = Some((tag_start, pos_after, prefix));
+                    }
+                    b"row" => {
+                        let mut r_idx = None;
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"r" {
+                                r_idx = attr
+                                    .unescape_value()
+                                    .ok()
+                                    .and_then(|s| s.parse::<u32>().ok());
+                            }
+                        }
+                        cur_row_num = r_idx.unwrap_or_else(|| cur_row_num.saturating_add(1));
+                        cur_col_num = 0;
+                        if cur_row_num == row {
+                            target_row_start = Some(tag_start);
+                            target_row_open_end = Some(pos_after);
+                            target_row_is_empty = true;
+                            target_row_prefix = prefix;
+                            cell_insert_pos = None;
+                            matched_cell = None;
+                        } else if cur_row_num > row && row_insert_pos.is_none() {
+                            row_insert_pos = Some(tag_start);
+                        }
+                    }
+                    b"c" => {
+                        let mut explicit_coord = None;
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"r"
+                                && let Ok(v) = attr.unescape_value()
+                                && let Ok(coords) = parse_a1_coords(&v)
+                            {
+                                explicit_coord = Some(coords);
+                            }
+                        }
+                        let (cr, cc) = match explicit_coord {
+                            Some((r, c)) => {
+                                cur_col_num = c;
+                                (r, c)
+                            }
+                            None => {
+                                cur_col_num = cur_col_num.saturating_add(1);
+                                (cur_row_num.max(1), cur_col_num)
+                            }
+                        };
+                        if (cr, cc) == (row, col) && in_target_row {
+                            matched_cell = Some((
+                                tag_start,
+                                pos_after,
+                                collect_preserved_cell_attrs(e),
+                                prefix,
+                                None,
+                            ));
+                        } else if in_target_row && cc > col && cell_insert_pos.is_none() {
+                            cell_insert_pos = Some(tag_start);
+                        }
+                    }
+                    b"f" if cur_cell_start.is_some() => {
+                        let mut is_shared = false;
+                        let mut has_ref = false;
+                        let mut si_val = None;
+                        for attr in e.attributes().flatten() {
+                            match attr.key.as_ref() {
+                                b"t" => is_shared = attr.unescape_value().ok().as_deref() == Some("shared"),
+                                b"ref" => has_ref = true,
+                                b"si" => si_val = attr.unescape_value().ok().and_then(|s| s.trim().parse::<u32>().ok()),
+                                _ => {}
+                            }
+                        }
+                        if is_shared && let Some(si) = si_val {
+                            *shared_si_counts.entry(si).or_insert(0) += 1;
+                            if has_ref {
+                                cur_cell_shared_anchor_si = Some(si);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let pos_after = reader.buffer_position() as usize;
+                let end_start = event_tag_start_xml(xml, pos_before);
+                match e.local_name().as_ref() {
+                    b"c" => {
+                        if let (Some(cs), Some(coord)) = (cur_cell_start.take(), cur_cell_coord.take()) {
+                            if coord == (row, col) && in_target_row {
+                                matched_cell = Some((
+                                    cs,
+                                    pos_after,
+                                    std::mem::take(&mut cur_cell_preserved_attrs),
+                                    cur_cell_prefix.clone(),
+                                    cur_cell_shared_anchor_si.take(),
+                                ));
+                            }
+                        }
+                        cur_cell_preserved_attrs.clear();
+                        cur_cell_shared_anchor_si = None;
+                    }
+                    b"row" => {
+                        if in_target_row {
+                            target_row_close_start = Some(end_start);
+                            in_target_row = false;
+                        }
+                    }
+                    b"sheetData" => {
+                        sd_close_start = Some(end_start);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(err) => bail!("malformed worksheet XML while patching cell {a1}: {err}"),
+            _ => {}
+        }
+    }
+
+    if sd_open_end.is_some() && sd_close_start.is_none() {
+        bail!("truncated <sheetData> (missing closing </sheetData>) while patching cell {a1}");
+    }
+    if target_row_start.is_some() && !target_row_is_empty && target_row_close_start.is_none() {
+        bail!("truncated <row r=\"{row}\"> (missing closing </row>) while patching cell {a1}");
+    }
+
+    // Case 1: existing cell at (row, col) in winning row -> replace in place (preserving style, xmlns:*, prefix!)
+    if let Some((cs, ce, preserved_attrs, pfx, shared_anchor_si)) = matched_cell {
+        if let Some(si) = shared_anchor_si {
+            let family_size = shared_si_counts.get(&si).copied().unwrap_or(0);
+            if family_size > 1 {
+                bail!(
+                    "refusing to overwrite shared-formula anchor {a1} (si={si}) while {} shared follower cell(s) depend on it; overwriting it directly in XML would orphan followers",
+                    family_size - 1
+                );
+            }
+        }
+        let replacement = format_raw_cell_xml_with_prefix(a1, &pfx, &preserved_attrs, val);
         let mut out = String::with_capacity(xml.len() + replacement.len());
-        out.push_str(&xml[..c_start]);
+        out.push_str(&xml[..cs]);
         out.push_str(&replacement);
-        out.push_str(&xml[cell_end..]);
+        out.push_str(&xml[ce..]);
         return Ok(out);
     }
 
-    let new_cell = format!("<c r=\"{a1}\"><f>{escaped_formula}</f></c>");
+    if matches!(val, RawXmlValue::Clear) {
+        return Ok(xml.to_string());
+    }
 
-    // Case 2: row exists (<row r="N"...>...</row>)
-    let row_marker = format!("<row r=\"{row}\"");
-    if let Some(row_start) = xml.find(&row_marker) {
-        let row_tag_end = xml[row_start..]
-            .find('>')
-            .ok_or_else(|| anyhow::anyhow!("unterminated <row> tag for row {row}"))?
-            + row_start;
-        if xml[row_start..=row_tag_end].ends_with("/>") {
-            // Self-closing row -> expand it
-            let open_without_slash = &xml[row_start..row_tag_end - 1];
+    // Case 2: winning row exists -> insert new cell into existing row in column order
+    if let (Some(rs), Some(roe)) = (target_row_start, target_row_open_end) {
+        let pfx = &target_row_prefix;
+        let new_cell = format_raw_cell_xml_with_prefix(a1, pfx, "", val);
+        if target_row_is_empty {
+            let open_tag = &xml[rs..roe];
+            let open_without_slash = open_tag
+                .strip_suffix("/>")
+                .unwrap_or(open_tag.trim_end_matches('>'));
             let mut out = String::with_capacity(xml.len() + new_cell.len() + 16);
-            out.push_str(&xml[..row_start]);
+            out.push_str(&xml[..rs]);
             out.push_str(open_without_slash);
             out.push('>');
             out.push_str(&new_cell);
-            out.push_str("</row>");
-            out.push_str(&xml[row_tag_end + 1..]);
+            out.push_str(&format!("</{pfx}row>"));
+            out.push_str(&xml[roe..]);
             return Ok(out);
         }
-
-        let row_close_rel = xml[row_tag_end + 1..]
-            .find("</row>")
+        let split_at = cell_insert_pos
+            .or(target_row_close_start)
             .ok_or_else(|| anyhow::anyhow!("unterminated </row> for row {row}"))?;
-        let row_close = row_tag_end + 1 + row_close_rel;
-        let row_body = &xml[row_tag_end + 1..row_close];
-
-        // Keep cells sorted by column index inside the row (required by strict XLSX parsers)
-        let mut insert_offset = row_body.len();
-        let mut scan = 0;
-        while let Some(rel) = row_body[scan..].find("<c ") {
-            let abs = scan + rel;
-            if let Some(gt) = row_body[abs..].find('>') {
-                let tag = &row_body[abs..=abs + gt];
-                if let Some(existing_r) = extract_attr(tag, "r")
-                    && let Ok((_, existing_col)) = parse_a1_coords(&existing_r)
-                    && existing_col > col
-                {
-                    insert_offset = abs;
-                    break;
-                }
-                scan = abs + gt + 1;
-            } else {
-                break;
-            }
-        }
-
-        let split_at = row_tag_end + 1 + insert_offset;
         let mut out = String::with_capacity(xml.len() + new_cell.len());
         out.push_str(&xml[..split_at]);
         out.push_str(&new_cell);
@@ -1119,48 +1312,31 @@ fn upsert_cell_formula_in_sheet_xml(
         return Ok(out);
     }
 
-    // Case 3: insert a new <row r="N"> in sorted row order inside <sheetData>...</sheetData>
-    let new_row = format!("<row r=\"{row}\">{new_cell}</row>");
-    if let Some(sd_empty) = xml.find("<sheetData/>") {
+    // Case 3: insert a new <row r="N"> in sorted row order inside <sheetData>
+    if let Some((es, ee, pfx)) = sd_empty_span {
+        let open_tag = &xml[es..ee];
+        let open_without_slash = open_tag
+            .strip_suffix("/>")
+            .unwrap_or(open_tag.trim_end_matches('>'));
+        let new_cell = format_raw_cell_xml_with_prefix(a1, &pfx, "", val);
+        let new_row = format!("<{pfx}row r=\"{row}\">{new_cell}</{pfx}row>");
         let mut out = String::with_capacity(xml.len() + new_row.len() + 32);
-        out.push_str(&xml[..sd_empty]);
-        out.push_str("<sheetData>");
+        out.push_str(&xml[..es]);
+        out.push_str(open_without_slash);
+        out.push('>');
         out.push_str(&new_row);
-        out.push_str("</sheetData>");
-        out.push_str(&xml[sd_empty + "<sheetData/>".len()..]);
+        out.push_str(&format!("</{pfx}sheetData>"));
+        out.push_str(&xml[ee..]);
         return Ok(out);
     }
 
-    let sd_open = xml
-        .find("<sheetData>")
-        .ok_or_else(|| anyhow::anyhow!("missing <sheetData> in worksheet XML"))?;
-    let sd_body_start = sd_open + "<sheetData>".len();
-    let sd_close = xml[sd_body_start..]
-        .find("</sheetData>")
-        .ok_or_else(|| anyhow::anyhow!("missing </sheetData> in worksheet XML"))?
-        + sd_body_start;
-    let sd_body = &xml[sd_body_start..sd_close];
-
-    let mut insert_offset = sd_body.len();
-    let mut scan = 0;
-    while let Some(rel) = sd_body[scan..].find("<row ") {
-        let abs = scan + rel;
-        if let Some(gt) = sd_body[abs..].find('>') {
-            let tag = &sd_body[abs..=abs + gt];
-            if let Some(existing_r) = extract_attr(tag, "r")
-                && let Ok(existing_row) = existing_r.parse::<u32>()
-                && existing_row > row
-            {
-                insert_offset = abs;
-                break;
-            }
-            scan = abs + gt + 1;
-        } else {
-            break;
-        }
-    }
-
-    let split_at = sd_body_start + insert_offset;
+    let _ = sd_open_end.ok_or_else(|| anyhow::anyhow!("missing <sheetData> in worksheet XML"))?;
+    let sd_close =
+        sd_close_start.ok_or_else(|| anyhow::anyhow!("missing </sheetData> in worksheet XML"))?;
+    let pfx = &sheet_prefix;
+    let new_cell = format_raw_cell_xml_with_prefix(a1, pfx, "", val);
+    let new_row = format!("<{pfx}row r=\"{row}\">{new_cell}</{pfx}row>");
+    let split_at = row_insert_pos.unwrap_or(sd_close);
     let mut out = String::with_capacity(xml.len() + new_row.len());
     out.push_str(&xml[..split_at]);
     out.push_str(&new_row);
@@ -1207,13 +1383,20 @@ pub fn compare_zip_parts(before: &[u8], after: &[u8]) -> Result<PreservationRece
 }
 
 fn read_all_zip_entries(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
+    crate::ooxml_sanitize::validate_xlsx_zip_safety(bytes)?;
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-    let mut map = BTreeMap::new();
+    let mut names = Vec::with_capacity(archive.len());
     for i in 0..archive.len() {
-        let mut f = archive.by_index(i)?;
-        let name = f.name().to_string();
-        let mut data = Vec::new();
-        f.read_to_end(&mut data)?;
+        names.push(archive.by_index(i)?.name().to_string());
+    }
+    let mut total_expanded = 0u64;
+    let mut map = BTreeMap::new();
+    for name in names {
+        let data = crate::ooxml_sanitize::read_zip_entry_bounded_bytes(
+            &mut archive,
+            &name,
+            &mut total_expanded,
+        )?;
         map.insert(name, data);
     }
     Ok(map)
@@ -1239,8 +1422,10 @@ pub fn backfill_formula_caches_lossless(
         return Ok((xlsx_bytes.to_vec(), 0));
     }
 
+    crate::ooxml_sanitize::validate_xlsx_zip_safety(xlsx_bytes)?;
+    let mut total_expanded = 0u64;
     let mut archive = ZipArchive::new(Cursor::new(xlsx_bytes))?;
-    let sheet_targets = map_sheet_names_to_paths(&mut archive)?;
+    let sheet_targets = map_sheet_names_to_paths_budgeted(&mut archive, &mut total_expanded)?;
 
     // Group caches by target worksheet ZIP path
     let mut by_path: BTreeMap<String, BTreeMap<String, &FormulaCacheValue>> = BTreeMap::new();
@@ -1266,8 +1451,7 @@ pub fn backfill_formula_caches_lossless(
             let mut file = archive.by_index(i)?;
             let name = file.name().to_string();
             if let Some(cell_map) = by_path.get(&name) {
-                let mut xml = String::new();
-                file.read_to_string(&mut xml)?;
+                let xml = read_zip_entry_to_string_budgeted(&mut file, &name, &mut total_expanded)?;
                 let (patched, n) = inject_missing_v_into_sheet_xml(&xml, cell_map);
                 total_injected += n;
                 writer.start_file(&name, opts)?;
@@ -1282,92 +1466,229 @@ pub fn backfill_formula_caches_lossless(
     Ok((out_buf, total_injected))
 }
 
+/// M4 fix: `quick-xml` span-based missing-`<v>` backfill handling multiline `<c\nr="B1">`,
+/// single-quoted `r='B1'`, whitespace around `=`, namespace prefixes, self-closing `<c/>`,
+/// empty `<v/>`/`<v></v>`, and implicit cell coordinates.
 fn inject_missing_v_into_sheet_xml(
     xml: &str,
     cell_map: &BTreeMap<String, &FormulaCacheValue>,
 ) -> (String, usize) {
-    let mut out = String::with_capacity(xml.len() + cell_map.len() * 24);
-    let mut pos = 0usize;
+    let mut reader = Reader::from_str(xml);
+    let mut patches: Vec<(usize, usize, String)> = Vec::new();
     let mut injected = 0usize;
 
-    while let Some(rel_start) = xml[pos..].find("<c ") {
-        let start = pos + rel_start;
-        out.push_str(&xml[pos..start]);
-        let Some(rel_end) = xml[start..].find("</c>") else {
-            out.push_str(&xml[start..]);
-            pos = xml.len();
-            break;
-        };
-        let end = start + rel_end + 4;
-        let cell_xml = &xml[start..end];
+    let mut cur_row_num: u32 = 0;
+    let mut cur_col_num: u32 = 0;
+    let mut cur_cell_start: Option<usize> = None;
+    let mut cur_cell_open_end: Option<usize> = None;
+    let mut cur_cell_a1: Option<String> = None;
+    let mut cur_cell_prefix = String::new();
+    let mut cur_has_f = false;
+    let mut cur_v_span: Option<(usize, usize)> = None;
+    let mut cur_v_start: Option<usize> = None;
+    let mut cur_v_nonempty = false;
+    let mut in_v = false;
 
-        // Extract r="A1" attribute from opening <c ...> tag
-        let open_end = cell_xml.find('>').unwrap_or(cell_xml.len());
-        let open_tag = &cell_xml[..open_end];
-        let cell_ref = extract_xml_attr(open_tag, "r");
-
-        if let Some(ref a1) = cell_ref
-            && let Some(val) = cell_map.get(a1.as_str())
-            && cell_xml.contains("<f")
-            && !cell_xml.contains("<v>")
-            && !cell_xml.contains("<v ")
-        {
-            let (t_attr, v_inner) = match val {
-                FormulaCacheValue::Number(n) => (None, format!("{n}")),
-                FormulaCacheValue::Bool(b) => (Some("b"), if *b { "1" } else { "0" }.to_string()),
-                FormulaCacheValue::Text(s) => (
-                    Some("str"),
-                    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"),
-                ),
-                FormulaCacheValue::Error(e) => (
-                    Some("e"),
-                    e.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"),
-                ),
-            };
-            // Ensure t="..." attribute on <c ...> matches the cached value type
-            let new_open = strip_xml_attr(open_tag, "t");
-            let new_open = if let Some(t) = t_attr {
-                format!("{new_open} t=\"{t}\"")
-            } else {
-                new_open
-            };
-            let body = &cell_xml[open_end + 1..cell_xml.len() - 4];
-            out.push_str(&new_open);
-            out.push('>');
-            out.push_str(body);
-            out.push_str("<v>");
-            out.push_str(&v_inner);
-            out.push_str("</v></c>");
-            injected += 1;
-        } else {
-            out.push_str(cell_xml);
+    loop {
+        let pos_before = reader.buffer_position() as usize;
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => {
+                let pos_after = reader.buffer_position() as usize;
+                let tag_start = event_tag_start_xml(xml, pos_before);
+                let qname = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let prefix = qname
+                    .split_once(':')
+                    .map(|(p, _)| format!("{p}:"))
+                    .unwrap_or_default();
+                match e.local_name().as_ref() {
+                    b"row" => {
+                        let mut r_idx = None;
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"r" {
+                                r_idx = attr
+                                    .unescape_value()
+                                    .ok()
+                                    .and_then(|s| s.parse::<u32>().ok());
+                            }
+                        }
+                        cur_row_num = r_idx.unwrap_or_else(|| cur_row_num.saturating_add(1));
+                        cur_col_num = 0;
+                    }
+                    b"c" => {
+                        let mut explicit_a1 = None;
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"r"
+                                && let Ok(v) = attr.unescape_value()
+                            {
+                                explicit_a1 = Some(v.into_owned());
+                            }
+                        }
+                        let a1 = match explicit_a1 {
+                            Some(s) => {
+                                if let Ok((_, c)) = parse_a1_coords(&s) {
+                                    cur_col_num = c;
+                                }
+                                s
+                            }
+                            None => {
+                                cur_col_num = cur_col_num.saturating_add(1);
+                                format_a1(cur_row_num.max(1), cur_col_num)
+                            }
+                        };
+                        cur_cell_start = Some(tag_start);
+                        cur_cell_open_end = Some(pos_after);
+                        cur_cell_a1 = Some(a1);
+                        cur_cell_prefix = prefix;
+                        cur_has_f = false;
+                        cur_v_span = None;
+                        cur_v_start = None;
+                        cur_v_nonempty = false;
+                        in_v = false;
+                    }
+                    b"f" if cur_cell_start.is_some() => {
+                        cur_has_f = true;
+                    }
+                    b"v" if cur_cell_start.is_some() => {
+                        cur_v_start = Some(tag_start);
+                        in_v = true;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                let pos_after = reader.buffer_position() as usize;
+                let tag_start = event_tag_start_xml(xml, pos_before);
+                match e.local_name().as_ref() {
+                    b"row" => {
+                        let mut r_idx = None;
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"r" {
+                                r_idx = attr
+                                    .unescape_value()
+                                    .ok()
+                                    .and_then(|s| s.parse::<u32>().ok());
+                            }
+                        }
+                        cur_row_num = r_idx.unwrap_or_else(|| cur_row_num.saturating_add(1));
+                        cur_col_num = 0;
+                    }
+                    b"c" => {
+                        let mut explicit_col = None;
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"r"
+                                && let Ok(v) = attr.unescape_value()
+                                && let Ok((_, c)) = parse_a1_coords(&v)
+                            {
+                                explicit_col = Some(c);
+                            }
+                        }
+                        cur_col_num = explicit_col.unwrap_or_else(|| cur_col_num.saturating_add(1));
+                    }
+                    b"f" if cur_cell_start.is_some() => {
+                        cur_has_f = true;
+                    }
+                    b"v" if cur_cell_start.is_some() => {
+                        cur_v_span = Some((tag_start, pos_after));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(ref e)) => {
+                if in_v && let Ok(t) = e.unescape() && !t.trim().is_empty() {
+                    cur_v_nonempty = true;
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let pos_after = reader.buffer_position() as usize;
+                let end_start = event_tag_start_xml(xml, pos_before);
+                match e.local_name().as_ref() {
+                    b"v" => {
+                        if let Some(vs) = cur_v_start.take() {
+                            cur_v_span = Some((vs, pos_after));
+                        }
+                        in_v = false;
+                    }
+                    b"c" => {
+                        if let (Some(cs), Some(coe), Some(a1)) = (
+                            cur_cell_start.take(),
+                            cur_cell_open_end.take(),
+                            cur_cell_a1.take(),
+                        ) {
+                            if cur_has_f
+                                && !cur_v_nonempty
+                                && let Some(val) = cell_map.get(a1.as_str())
+                            {
+                                let (t_attr, v_inner) = match val {
+                                    FormulaCacheValue::Number(n) => (None, format!("{n}")),
+                                    FormulaCacheValue::Bool(b) => {
+                                        (Some("b"), if *b { "1" } else { "0" }.to_string())
+                                    }
+                                    FormulaCacheValue::Text(s) => (
+                                        Some("str"),
+                                        s.replace('&', "&amp;")
+                                            .replace('<', "&lt;")
+                                            .replace('>', "&gt;"),
+                                    ),
+                                    FormulaCacheValue::Error(e) => (
+                                        Some("e"),
+                                        e.replace('&', "&amp;")
+                                            .replace('<', "&lt;")
+                                            .replace('>', "&gt;"),
+                                    ),
+                                };
+                                let pfx = &cur_cell_prefix;
+                                let open_tag = &xml[cs..coe - 1];
+                                let stripped_open =
+                                    crate::ooxml_sanitize::strip_xml_attr_span_aware(open_tag, "t");
+                                let new_open = if let Some(t) = t_attr {
+                                    format!("{stripped_open} t=\"{t}\">")
+                                } else {
+                                    format!("{stripped_open}>")
+                                };
+                                let body = &xml[coe..end_start];
+                                let mut replacement = String::with_capacity(body.len() + 64);
+                                replacement.push_str(&new_open);
+                                if let Some((vs, ve)) = cur_v_span {
+                                    let rel_vs = vs - coe;
+                                    let rel_ve = ve - coe;
+                                    replacement.push_str(&body[..rel_vs]);
+                                    replacement.push_str(&format!("<{pfx}v>{v_inner}</{pfx}v>"));
+                                    replacement.push_str(&body[rel_ve..]);
+                                } else {
+                                    replacement.push_str(body);
+                                    replacement.push_str(&format!("<{pfx}v>{v_inner}</{pfx}v>"));
+                                }
+                                replacement.push_str(&xml[end_start..pos_after]);
+                                patches.push((cs, pos_after, replacement));
+                                injected += 1;
+                            }
+                        }
+                        cur_has_f = false;
+                        cur_v_span = None;
+                        cur_v_nonempty = false;
+                        in_v = false;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
         }
-        pos = end;
     }
 
-    if pos < xml.len() {
-        out.push_str(&xml[pos..]);
+    if patches.is_empty() {
+        return (xml.to_string(), 0);
     }
+    let mut out = String::with_capacity(xml.len() + patches.len() * 32);
+    let mut cursor = 0usize;
+    for (s, e, rep) in patches {
+        if s >= cursor && e <= xml.len() {
+            out.push_str(&xml[cursor..s]);
+            out.push_str(&rep);
+            cursor = e;
+        }
+    }
+    out.push_str(&xml[cursor..]);
     (out, injected)
-}
-
-fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
-    let needle = format!(" {attr}=\"");
-    let start = tag.find(&needle)? + needle.len();
-    let end = tag[start..].find('"')? + start;
-    Some(tag[start..end].to_string())
-}
-
-fn strip_xml_attr(tag: &str, attr: &str) -> String {
-    let needle = format!(" {attr}=\"");
-    if let Some(start) = tag.find(&needle)
-        && let Some(rel_end) = tag[start + needle.len()..].find('"')
-    {
-        let end = start + needle.len() + rel_end + 1;
-        let mut s = String::with_capacity(tag.len());
-        s.push_str(&tag[..start]);
-        s.push_str(&tag[end..]);
-        return s;
-    }
-    tag.to_string()
 }

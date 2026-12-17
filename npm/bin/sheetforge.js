@@ -4,9 +4,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import https from "node:https";
+import { fileURLToPath } from "node:url";
 
 const REPO = "phippsbot-byte/sheetforge";
-const VERSION = "v0.4.0";
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const pkg = JSON.parse(
+  fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"),
+);
+const VERSION = `v${pkg.version}`;
 
 function targetTriple() {
   if (process.platform === "darwin" && process.arch === "arm64") {
@@ -57,4 +62,11 @@ async function ensureBinary() {
 
 const bin = await ensureBinary();
 const res = spawnSync(bin, process.argv.slice(2), { stdio: "inherit" });
-process.exit(res.status ?? 0);
+if (res.error) {
+  console.error(res.error.message);
+  process.exit(1);
+}
+if (res.signal) {
+  process.kill(process.pid, res.signal);
+}
+process.exit(res.status ?? 1);
